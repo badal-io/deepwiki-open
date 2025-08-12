@@ -1,0 +1,261 @@
+You are implementing **Multi-Repo Projects** in an app based on the existing **deepwiki-open** stack. Keep the backend/auth and single-repo pipeline intact; add a thin orchestration/UI layer for multi-repo. Follow this spec exactly.
+
+## Goals (non-negotiable)
+
+* Add a **Single Repo / Multi Repo** toggle in the UI.
+* If **Multi Repo** is chosen, prompt for a **Project Name**, then allow adding **N repos** (Git URLs or local paths) and **optional doc paths**.
+* For each repo in a multi-repo project, **run the existing single-repo pipeline unchanged** and persist artifacts **separately**.
+* For multi-repo projects, **project-level** outputs must include:
+
+  * **Interactions** (cross-repo/API/service dependencies) in a clean JSON + Markdown “overview”.
+  * **System Architecture** text explaining how the application works when fully integrated.
+  * A **Full Mermaid diagram** of **how all repos interact** to make the application (client-side render + SVG/PNG export).
+  * A **global combined JSON call hierarchy** containing **all functions, their children, and dependencies** across repos (with repo-qualified names).
+* In the **sidebar**, show all **project-level items** and each **repo’s artifacts**. Keep all URLs (internal links) in the sidebar.
+* Show **all files inline** in the UI (Markdown, Mermaid, JSON, PDFs, DOCX, images) using the **existing deepwiki-open viewers** with only path adjustments; **no forced download** (provide a manual Download button only).
+* On the **Main Page**, under **Existing Projects**, display the **Project Name** supplied by the user; clicking opens the project without re-running analysis.
+* For viewing **project documentation**, reuse the **original deepwiki-open layout** (sidebar navigation on the left, document on the right, with diagrams and code snippets). Only adjust pathing.
+
+## Hard constraints
+
+* **Do not change** deepwiki-open’s backend/core single-repo analysis logic; call it per repo and store outputs by repo.
+* **Auth**: use the existing mechanism. For private repos in a multi-repo project, support **per-repo PAT** input in the UI and pass it through to the underlying analyzer invocation.
+* **Storage layout** (must match exactly):
+
+  * Per repo: `/data/projects/<projectName>/<repoSlug>/*` (mirror the existing single-repo artifact structure inside each repo folder).
+  * **No separate project-level folder**; compute project-level pages on demand from per-repo artifacts, but cache the generated project-level files inside `/data/projects/<projectName>/_project/*` if needed for fast reloads (optional, only if you create them).
+* Vector DB / semantic search: **defer** (do not add any new vector modes).
+* Performance limits/time budgets: **out of scope** for now.
+* Error handling: **per-repo failures must not block** the project; show warnings and partial results.
+
+## Information Architecture (Sidebar)
+
+For a multi-repo project `<projectName>`, the sidebar must render these nodes:
+
+**Project Level**
+
+* `System Overview` (Markdown): Human-readable doc describing the integrated system (generated from repo artifacts).
+* `Interactions` (Markdown + JSON): Cross-repo interactions, API call edges, data flows, queues/topics, shared DBs. Include a JSON source tab (downloadable) and a formatted Markdown view.
+* `Full Mermaid` (render + Export SVG/PNG): A single Mermaid diagram of **all repos** and their links; generated client-side from the aggregated interaction model.
+* `Search` (use current deepwiki-open search, pointing to combined index if trivial; otherwise basic filename/content search).
+* `stakeholders.json` (if you surface a merged view; optional—if you choose not to merge, skip)
+* `business-logic.json` (same as above; optional—if not merged, skip)
+
+**Per Repo** (repeat for each `<repoSlug>`)
+
+* `architecture.md`
+* `architecture.mmd` (rendered as diagram)
+* `function_hierarchy.json`
+* `function_summaries.json`
+* `docs/*` (show all additional docs inline: MD, PDF, DOCX, images)
+
+Keep **all internal URLs** in the sidebar so the user never has to download just to view.
+
+## UI/UX flows
+
+### 1) Create Project (Multi Repo)
+
+* Entry point: existing landing/home screen.
+* Add a segmented control or two buttons: **Single Repo** | **Multi Repo**.
+* When **Multi Repo** is selected:
+
+  * Show an input `Project Name` (required, unique).
+  * Show a dynamic list where the user can **Add Repository** items:
+
+    * Fields per item: `Repo URL or Local Path`, optional `Docs Path`, optional `PAT` (for private).
+    * Add/Remove rows; min 1.
+  * “Create Project” button:
+
+    * Persist a **project manifest** at `/data/projects/<projectName>/_manifest.json` with this shape:
+
+      ```json
+      {
+        "projectName": "<string>",
+        "repos": [
+          { "slug": "<derived-safe-slug>", "source": "<git-url-or-path>", "docsPath": "<path-or-null>", "patRef": "<id-or-null>" }
+        ],
+        "createdAt": "<ISO8601>",
+        "version": 1
+      }
+      ```
+    * Kick off **per-repo analysis** by invoking the **existing single-repo analyzer** N times (one per repo), passing PAT if provided.
+    * Write artifacts to `/data/projects/<projectName>/<repoSlug>/*`.
+    * Do **not** block the UI; display a project “building” state and stream per-repo status.
+
+### 2) Project Page (Existing Projects list)
+
+* On the main page, list existing projects by scanning `/data/projects/*/_manifest.json`.
+* Clicking a project opens the **Project View**.
+* Do **not** re-run analysis automatically; read the existing artifacts and render.
+
+### 3) Project View
+
+* Left: **Sidebar** (tree described above).
+* Right: **Viewer** using existing deepwiki-open components (Markdown, Mermaid, JSON, PDFs, DOCX) with updated **path mapping**:
+
+  * Wherever the original code expected `output/*`, map to `/data/projects/<projectName>/<repoSlug>/*` for per-repo items.
+  * For project-level pages (Overview, Interactions, Full Mermaid), generate content on demand from all `<repoSlug>` artifacts, then render.
+
+## Orchestration logic (multi-repo)
+
+Create a small orchestrator that:
+
+1. Reads the project’s `_manifest.json`.
+2. For each repo:
+
+   * If artifacts folder exists and is non-empty, **reuse**; otherwise call the existing analyzer with:
+
+     * `source`: repo URL/path
+     * `docs`: doc path (optional)
+     * `pat`: per-repo PAT (if any)
+     * `outdir`: `/data/projects/<projectName>/<repoSlug>`
+3. After all available repos load, build **project-level models** in memory:
+
+   * **Combined function hierarchy**: load each repo’s `function_hierarchy.json`, prefix function ids with `<repoSlug>::` (or add `{ "repo": "<repoSlug>" }` metadata on each node) to avoid collisions, then merge into one graph.
+   * **Interactions model**: derive cross-repo edges by scanning:
+
+     * function summaries for outbound HTTP calls, message buses, DB reads/writes referencing another repo’s known services
+     * architecture.mmd nodes/links where names overlap across repos
+     * simple heuristics: service name matches, URL bases, import prefixes (for mono-repo splits), or documented integration points in `/docs/*`.
+   * **System Overview**: synthesize Markdown with:
+
+     * High-level description of each repo’s role
+     * How data flows between repos
+     * External dependencies (DBs, queues, third-party APIs)
+     * Known ingress/egress points
+4. Provide these to the UI:
+
+   * `Interactions` (JSON + generated Markdown)
+   * `Full Mermaid` definition string
+   * `Combined hierarchy` (JSON) for viewing/downloading
+
+> Note: Keep the **exact single-repo artifact formats** untouched inside each repo folder.
+
+## Rendering & export
+
+* **Mermaid (client-side)**: Use the same viewer approach as deepwiki-open (Mermaid render in the browser). Add an **Export SVG/PNG** control:
+
+  * SVG: `mermaidAPI.render` + serialize to `<svg>` string; download.
+  * PNG: draw SVG to a canvas and export as PNG; download.
+* **File viewers**: Reuse existing components, only adjust **path resolution**.
+
+  * Markdown: same renderer (with code fences).
+  * Mermaid `.mmd`: render live.
+  * JSON: Monaco viewer.
+  * PDFs: PDF.js.
+  * DOCX: `mammoth` to HTML (client or server, as used today).
+  * Images: `<img>` viewer.
+* **Downloads**: Provide a “Download” button for raw files; never force downloads for simple viewing.
+
+## Per-repo PAT
+
+* UI lets users attach an optional PAT per repo row.
+* Store a short-lived reference only (e.g., in a server-side memory cache keyed by `<projectName>:<repoSlug>` during the run) or use the **existing deepwiki-open** secure passing approach; do **not** log PATs.
+* Pass PAT to the single-repo analyzer invocation for that repo only.
+
+## Error UX
+
+* If a repo fails analysis:
+
+  * Show a warning badge on that repo in the sidebar.
+  * Still render other repos and project-level pages using whatever is available.
+  * In `Interactions`, mark missing repo edges as “unknown” gracefully.
+
+## Data contracts
+
+### Combined hierarchy (project-level)
+
+* File (virtual or cached): `/data/projects/<projectName>/_project/combined_function_hierarchy.json`
+* Shape:
+
+  ```json
+  {
+    "version": 1,
+    "project": "<projectName>",
+    "repos": ["<repoSlug1>", "<repoSlug2>"],
+    "nodes": [
+      { "id": "<repoSlug>::<functionId>", "name": "<fnName>", "repo": "<repoSlug>", "path": "<file>", "meta": { } }
+    ],
+    "edges": [
+      { "from": "<repoSlugA>::<functionA>", "to": "<repoSlugB>::<functionB>", "type": "calls" }
+    ]
+  }
+  ```
+
+### Interactions (project-level)
+
+* File (virtual or cached): `/data/projects/<projectName>/_project/interactions.json`
+* Shape:
+
+  ```json
+  {
+    "version": 1,
+    "project": "<projectName>",
+    "services": [
+      { "repo": "<repoSlug>", "name": "<service/module>", "endpoints": ["GET /x", "POST /y"], "externalDeps": ["stripe", "s3"] }
+    ],
+    "links": [
+      { "from": "<repoSlugA>", "to": "<repoSlugB>", "via": ["HTTP https://b/api/..."], "confidence": 0.8 }
+    ],
+    "notes": ["Derivations and heuristics used..."]
+  }
+  ```
+
+### Full Mermaid (project-level)
+
+* File (virtual or cached): `/data/projects/<projectName>/_project/full_architecture.mmd`
+* Content: a single **graph TD** Mermaid diagram showing each repo as a node (and internal key services if inferable), with edges from `interactions.json`. Example:
+
+  ```
+  graph TD
+    repoA[repoA: auth-service] --> repoB[repoB: payments]
+    repoB --> repoC[repoC: notifications]
+    repoA --> extS3[(S3)]
+  ```
+
+## Routing & components (keep naming idiomatic to the existing codebase)
+
+* Add **Project List Page**: scans manifests; shows “Create Project” (Multi Repo mode) and existing projects.
+* Add **Project Create Modal/Page**:
+
+  * Toggle Single/Multi, inputs for Project Name, dynamic repo rows.
+* Add **Project View Page**:
+
+  * Sidebar tree (Project + Repos).
+  * Viewer panel (reuse existing).
+  * Controller that builds/loads project-level models (combined hierarchy, interactions, full mermaid) from per-repo artifacts.
+* Add minimal **orchestrator service** (frontend or server route if needed) to:
+
+  * Trigger per-repo analyzer (same way the app triggers single-repo today).
+  * Track per-repo status (pending/success/failure).
+  * Cache project-level generated artifacts under `_project/` if you choose to persist them.
+
+## Acceptance Criteria
+
+1. **Create Multi-Repo Project**: User can name a project, add multiple repos/docs, and run analysis; artifacts appear under `/data/projects/<projectName>/<repoSlug>/*`.
+2. **Project List**: Main page shows previously created projects by their **Project Name**; clicking opens without regenerating.
+3. **Sidebar**: Shows **Project Level** (System Overview, Interactions, Full Mermaid, Search, stakeholders.json, business-logic.json) and **Per-Repo** items (architecture.md, architecture.mmd, function\_hierarchy.json, function\_summaries.json, docs/\*).
+4. **Inline Viewing**: All file types render inline using existing viewers; downloads are optional via a button.
+5. **Full-System Diagram**: One Mermaid diagram renders client-side and can be **Exported as SVG/PNG**.
+6. **Combined Hierarchy**: A merged `combined_function_hierarchy.json` (repo-qualified nodes/edges) is viewable/downloadable.
+7. **Interactions**: A clear JSON + Markdown page lists cross-repo links; missing repos don’t block others.
+8. **Auth & PAT**: Per-repo PATs are supported and used only for that repo’s analysis; PATs are not logged.
+9. **No backend changes to core analyzer**: Single-repo pipeline remains unmodified; multi-repo is an orchestration/UI layer.
+10. **Error Tolerance**: A failed repo flags a warning but the project remains explorable.
+
+## Out of scope (explicit)
+
+* New backend endpoints, OAuth changes, or vector DB features.
+* Performance optimization beyond basic non-blocking UI.
+* Global stakeholders/business-logic merged views (optional only).
+
+Implement now. Prefer small, focused PRs:
+
+1. UI create/list project + manifest
+2. Orchestrator + per-repo runs
+3. Sidebar + viewers pathing
+4. Project-level interactions + full mermaid
+5. Combined hierarchy
+6. Export buttons + polish
+
+When done, add a short README section: “Multi-Repo Projects (Beta)” with a 60-second quickstart.

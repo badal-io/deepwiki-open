@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Markdown from '@/components/Markdown';
 import Mermaid from '@/components/Mermaid';
+import { useRouter } from 'next/navigation';
 
 type SystemArtifacts = {
   integration_map_path: string;
@@ -11,6 +12,7 @@ type SystemArtifacts = {
   architecture_system_md_path: string;
   interactions_mmd_url?: string;
   architecture_system_md_url?: string;
+  integration_map_url?: string;
 };
 
 type PerRepoArtifacts = {
@@ -44,12 +46,14 @@ type SystemResponse = {
 export default function SystemDocsPage() {
   const params = useParams();
   const systemId = params.systemId as string;
+  const router = useRouter();
 
   const [data, setData] = useState<SystemResponse | null>(null);
   const [md, setMd] = useState<string>('');
   const [mmd, setMmd] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   // no-op state reserved for future UX polish (download progress)
+  const [isRegenerating, setIsRegenerating] = useState(false);
 
   useEffect(() => {
     const run = async () => {
@@ -71,6 +75,41 @@ export default function SystemDocsPage() {
     if (systemId) run();
   }, [systemId]);
 
+  const handleRegenerate = async () => {
+    if (!data) return;
+    try {
+      setIsRegenerating(true);
+      // Build a minimal payload from current per_repo entries
+      const repos = (data.per_repo || []).map(p => ({
+        owner: p.owner,
+        repo: p.repo,
+        type: (p.repo_type as unknown as string) || 'github'
+      }));
+      if (!repos.length) {
+        setError('No repositories to regenerate');
+        return;
+      }
+      const payload = { repos, language: 'en', force: true };
+      const resp = await fetch('/api/analyze/multi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const json = await resp.json();
+      if (!resp.ok) {
+        setError(json?.error || 'Failed to regenerate');
+        return;
+      }
+      const nextId = json?.systemId || systemId;
+      router.push(`/system/${nextId}`);
+    } catch (e) {
+      console.error('Regenerate failed', e);
+      setError('Unexpected error while regenerating');
+    } finally {
+      setIsRegenerating(false);
+    }
+  };
+
   return (
     <div className="p-6 max-w-5xl mx-auto">
       <h1 className="text-2xl font-bold mb-2">System Documentation</h1>
@@ -90,6 +129,23 @@ export default function SystemDocsPage() {
       )}
 
       <div className="grid grid-cols-1 gap-6">
+        <div className="flex items-center justify-between">
+          <div />
+          <div className="flex items-center gap-3">
+            {data?.system?.integration_map_url && (
+              <a className="text-sm text-[var(--accent-primary)] hover:underline" href={data.system.integration_map_url} download>
+                Download integration_map.json
+              </a>
+            )}
+            <button
+              className="btn-japanese px-3 py-1.5 rounded disabled:opacity-50"
+              onClick={handleRegenerate}
+              disabled={isRegenerating}
+            >
+              {isRegenerating ? 'Regenerating…' : 'Regenerate'}
+            </button>
+          </div>
+        </div>
         <div className="bg-[var(--card-bg)] p-4 rounded border border-[var(--border-color)]">
           <h2 className="text-lg font-semibold mb-3">Interactions</h2>
           {mmd ? <Mermaid chart={mmd} /> : <div className="text-sm text-[var(--muted)]">No diagram preview available.</div>}

@@ -516,6 +516,49 @@ async def analyze_multiple_repos(req: MultiRepoAnalyzeRequest):
     except Exception:
         pass
 
+    # Post-process: enrich per-repo architecture MD with detected cross-repo relationships
+    try:
+        edges = integration.get("edges", []) if isinstance(integration, dict) else []
+        for p in per_repo:
+            try:
+                repo_nid = f"{p.repo_type}:{p.owner}/{p.repo}".strip(':')
+                related = [e for e in edges if e.get('from') == repo_nid or e.get('to') == repo_nid]
+                if not related:
+                    continue
+                md_path = p.architecture_md_path
+                content = ""
+                try:
+                    with open(md_path, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                except Exception:
+                    content = ""
+                # Build relationships block
+                rel_lines = ["\n## Cross-Repo Relationships", ""]
+                for e in related:
+                    etype = e.get('type', 'link')
+                    frm = e.get('from', '')
+                    to = e.get('to', '')
+                    endpoint = e.get('endpoint') or e.get('event') or ''
+                    if endpoint:
+                        rel_lines.append(f"- {frm} → {to}: {etype} {endpoint}")
+                    else:
+                        rel_lines.append(f"- {frm} → {to}: {etype}")
+                rel_lines.append("")
+                rel_block = "\n".join(rel_lines)
+                # Replace existing section header if present, otherwise append
+                if "## Cross-Repo Relationships" in content:
+                    # Keep content before the header, then inject new block at the end
+                    # Simple approach: drop old section tail and append new block
+                    head = content.split("## Cross-Repo Relationships", 1)[0].rstrip()
+                    content = head + rel_block
+                else:
+                    content = (content.rstrip() + rel_block) if content else rel_block
+                write_text(md_path, content)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
     resp = MultiRepoAnalyzeResponse(
         systemId=system_id,
         per_repo=per_repo,
@@ -643,6 +686,7 @@ async def get_system_artifacts(systemId: str = Query(..., alias="systemId")):
             "integration_map_path": integration_map,
             "interactions_mmd_path": interactions_mmd,
             "architecture_system_md_path": architecture_system_md,
+            "integration_map_url": _to_url("integration_map.json"),
             "interactions_mmd_url": _to_url("interactions.mmd"),
             "architecture_system_md_url": _to_url("architecture_system.md"),
         },
