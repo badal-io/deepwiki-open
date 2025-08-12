@@ -44,9 +44,26 @@ def test_generate_per_repo_artifacts_creates_all_files(temp_system_dir):
 
     fh = json.loads(Path(artifacts.function_hierarchy_json_path).read_text(encoding="utf-8"))
     assert fh.get("repo") == repo_prefix
+    nodes = fh.get("nodes", [])
+    assert isinstance(nodes, list)
+    assert len(nodes) > 0
+    for n in nodes:
+        nid = n.get("id", "")
+        # Exact pattern: <repoType>:<owner>/<repo>::<filePath>#<symbol>
+        assert nid.count("::") == 1
+        prefix, anchor = nid.split("::", 1)
+        assert prefix == repo_prefix
+        assert "#" in anchor and not anchor.endswith("#")
 
     fs = json.loads(Path(artifacts.function_summaries_json_path).read_text(encoding="utf-8"))
     assert fs.get("repo") == repo_prefix
+    funcs = fs.get("functions", {})
+    assert isinstance(funcs, dict)
+    for fid in funcs.keys():
+        assert fid.count("::") == 1
+        prefix, anchor = fid.split("::", 1)
+        assert prefix == repo_prefix
+        assert "#" in anchor and not anchor.endswith("#")
 
     st = json.loads(Path(artifacts.stakeholders_json_path).read_text(encoding="utf-8"))
     assert st.get("repo") == repo_prefix

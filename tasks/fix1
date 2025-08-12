@@ -1,0 +1,235 @@
+### Multi‑repo documentation: issues and fixes
+
+#### Status: Implemented
+
+- Backend now serves artifact files via HTTP and returns download URLs (not raw file paths).
+- Multi‑repo artifacts are persisted with a manifest and reused across runs unless forced.
+- Frontend download links work for system and per‑repo artifacts; added per‑repo architecture previews.
+- Increased prompt context (larger file excerpts) to improve generated documentation quality.
+- Multi‑repo backend tests pass; unrelated streaming test requires custom fixtures (unchanged).
+
+#### New endpoints and params
+
+- GET `/api/system/artifacts/file?systemId=<id>&file=<name>`: downloads an artifact file safely (prevents traversal). Media types: `.md=text/markdown`, `.mmd=text/plain`, `.json=application/json`.
+- POST `/api/analyze/multi` now accepts `force: boolean` to bypass cache and regenerate artifacts.
+
+#### Frontend updates
+
+- New proxy route: `src/app/api/system/artifacts/file/route.ts` forwards downloads to the backend and preserves headers.
+- System page `src/app/system/[systemId]/page.tsx` now uses `*_url` fields for downloads; also renders per‑repo architecture previews when available.
+
+- Problem: “Only a template, no actual documentation”
+  - Root causes:
+    - Backend falls back to placeholder content when model calls fail or return empty. In `api/data_pipeline.py` `generate_per_repo_artifacts`, `_call_llm` returns empty on failure and the code writes a scaffold with placeholder sections (e.g., “- ...”).
+    - Prompts use a tiny excerpt of files (`_build_files_excerpt` defaults to 10 files, 800 chars per file). Even when the model runs, the context is low, yielding thin output.
+    - System page preview shows only top-level docs (system markdown and interactions.mmd). It does not render per-repo architecture content; it only provides download links for per-repo artifacts.
+  - Concrete evidence:
+    - Fallback scaffold in `generate_per_repo_artifacts`:
+      ```1187:1445:api/data_pipeline.py
+      def generate_per_repo_artifacts(repo, req):
+        ...
+        arch_md_content = _call_llm(arch_prompt)
+        if not arch_md_content or "# Architecture" not in arch_md_content:
+            arch_md_content = (
+                f"# {h['title']} — {repo_prefix}\n\n"
+                f"## {h['overview']}\n\nDocuments indexed: {len(documents)}\n\n"
+                f"## {h['key_modules']}\n\n- ...\n\n"
+                f"## {h['data_flows']}\n\n- ...\n\n"
+                f"## {h['infra']}\n\n- ...\n\n"
+                f"## {h['risks']}\n\n- ...\n\n"
+                f"## {h['cross']}\n\n- (to be enriched)\n"
+            )
+      ```
+    - System page only previews `previews.architecture_system_md` and `previews.interactions_mmd`; per‑repo content is not previewed:
+      ```35:181:src/app/system/[systemId]/page.tsx
+      if (json?.previews?.architecture_system_md) setMd(json.previews.architecture_system_md);
+      if (json?.previews?.interactions_mmd) setMmd(json.previews.interactions_mmd);
+      ```
+- Problem: “None of the download links on the multi artifacts work”
+  - Root cause:
+    - Backend returns filesystem paths (e.g., `~/.adalflow/systemdocs/system_<id>/architecture_...md`), and the frontend uses those as hrefs. Browsers cannot fetch local server files by path.
+    - No HTTP route exists to serve those files.
+  - Concrete evidence:
+    - UI anchors point to raw paths:
+      ```108:181:src/app/system/[systemId]/page.tsx
+      <a href={data.system.interactions_mmd_path} download>...
+      <a href={p.architecture_md_path} download>...
+      ```
+    - Backend `get_system_artifacts` returns paths not URLs:
+      ```494:571:api/api.py
+      return {
+        "system": {
+          "integration_map_path": integration_map,
+          "interactions_mmd_path": interactions_mmd,
+          "architecture_system_md_path": architecture_system_md
+        },
+        "per_repo": [... file paths ...]
+      }
+      ```
+- Problem: “All generated docs for multi repo should be saved and reused like single repo”
+  - Current behavior:
+    - Good: Multi-repo uses deterministic `systemId` and writes per-repo and system files under `~/.adalflow/systemdocs/system_<systemId>/`.
+    - Gaps:
+      - No reuse short‑circuit: backend always re-generates per-repo artifacts (and system docs) even if files exist.
+      - No manifest is saved; `get_system_artifacts` reconstructs per‑repo entries by listing files and loses `repo_type`.
+      - No “force regenerate” toggle.
+  - Concrete evidence:
+    - System dir and write helpers exist, reuse not implemented:
+      ```365:391:api/api.py
+      SYSTEM_DOCS_DIR = os.path.join(get_adalflow_default_root_path(), "systemdocs")
+      def get_system_dir(system_id: str) -> str: ...
+      ```
+    - Per‑repo always generated in the loop:
+      ```419:492:api/api.py
+      for r in req.repos:
+          artifacts = generate_per_repo_artifacts(r, req)
+          per_repo.append(artifacts)
+      ```
+    - `get_system_artifacts` infers `per_repo` by reading filenames, leaving `repo_type` empty:
+      ```530:557:api/api.py
+      "repo_type": "",
+      ```
+
+### What changed
+
+- Backend: add file-serving endpoint and return URLs (not paths)
+  - Add `GET /api/system/artifacts/file?systemId=<id>&file=<name>` that:
+    - Sanitizes `file` and ensures it resolves within `get_system_dir(systemId)`.
+    - Returns `FileResponse` with `Content-Disposition: attachment`.
+    - Media types: md `text/markdown`, mmd `text/plain`, json `application/json`.
+  - In `get_system_artifacts`, return URL fields (e.g., `interactions_mmd_url`, `architecture_system_md_url`, and per-repo URLs) using the new endpoint, not filesystem paths.
+  - Keep absolute paths internally for debugging, but the UI should use URLs.
+- Frontend: proxy route for file endpoint and update links
+  - Create `src/app/api/system/artifacts/file/route.ts` proxying to backend similar to existing `src/app/api/system/artifacts/route.ts`.
+  - Update `src/app/system/[systemId]/page.tsx` to use `*_url` fields for `href` attributes.
+- Backend: persist and reuse (“like single repo”)
+  - Write a manifest `per_repo.json` under the system dir with the exact `PerRepoArtifacts` list (including `repo_type`).
+    - In `analyze_multiple_repos` after generation:
+      - Save `per_repo.json` and `integration.json` (already `integration_map.json` exists).
+    - In subsequent calls:
+      - If `per_repo.json`, `integration_map.json`, `interactions.mmd`, and `architecture_system.md` exist and no `force=true`, skip regeneration and return the manifest contents.
+  - In `get_system_artifacts`:
+    - If `per_repo.json` exists, load it instead of reconstructing from filenames (preserves `repo_type`).
+- Backend: better docs quality
+  - Increase context for LLM prompts:
+    - Raise `_build_files_excerpt` limits (e.g., 30 files, 1500 chars per file), and prefer top‑level files or entrypoints first.
+    - Include detected cross-repo edges summary in the per-repo `Cross-Repo Relationships` section by referencing `integration_map`.
+  - Add “force” param to `POST /api/analyze/multi` (e.g., `force: bool=False`) to overwrite cached artifacts.
+
+### Minimal code edits (high-level)
+
+- Backend: new file endpoint
+  - `api/api.py`
+    - Add:
+      ```python
+      from fastapi.responses import FileResponse
+      from pathlib import Path
+
+      @app.get("/api/system/artifacts/file")
+      async def get_system_artifact_file(systemId: str = Query(...), file: str = Query(...)):
+          base = Path(get_system_dir(systemId)).resolve()
+          target = (base / file).resolve()
+          if not str(target).startswith(str(base)) or not target.exists():
+              raise HTTPException(status_code=404, detail="File not found")
+          # media type
+          if file.endswith(".md"):
+              media = "text/markdown"
+          elif file.endswith(".mmd"):
+              media = "text/plain"
+          elif file.endswith(".json"):
+              media = "application/json"
+          else:
+              media = "application/octet-stream"
+          return FileResponse(str(target), media_type=media, filename=file)
+      ```
+    - In `get_system_artifacts`, return `*_url` fields:
+      - `interactions_mmd_url = f"/api/system/artifacts/file?systemId={systemId}&file=interactions.mmd"`
+      - Same for `architecture_system_md_url`.
+      - For per-repo, build filenames from `owner_repo` base and return URLs: `architecture_md_url`, `architecture_mmd_url`, `function_hierarchy_json_url`, `function_summaries_json_url`, `stakeholders_json_url`, `business_logic_json_url`.
+- Backend: persist manifest and reuse
+  - `api/api.py` `analyze_multiple_repos`:
+    - If all artifacts present and `not req.force`, load `per_repo.json` and fast‑return.
+    - After generation, write `per_repo.json`:
+      ```python
+      write_text(os.path.join(sys_dir, "per_repo.json"), json.dumps([p.model_dump() for p in per_repo], indent=2))
+      ```
+  - `api/api.py` `get_system_artifacts`:
+    - Prefer loading `per_repo.json` if present instead of reconstructing from filenames.
+- Frontend: proxy and UI links
+  - `src/app/api/system/artifacts/file/route.ts`:
+    - Mirror the existing proxy pattern:
+      ```ts
+      export async function GET(req: NextRequest) {
+        const target = `${TARGET_SERVER_BASE_URL}/api/system/artifacts/file${req.nextUrl.search}`;
+        const resp = await fetch(target);
+        const blob = await resp.blob();
+        return new NextResponse(blob, { status: resp.status, headers: { 'Content-Type': resp.headers.get('Content-Type') || 'application/octet-stream' }});
+      }
+      ```
+      Note: For streaming and content-disposition, consider `NextResponse` headers passthrough.
+  - `src/app/system/[systemId]/page.tsx`:
+    - Use `data.system.interactions_mmd_url`, `data.system.architecture_system_md_url` and per‑repo `*_url` fields for anchor `href`.
+
+### Optional enhancements (quality)
+
+- Per‑repo previews: show a small preview of each repo’s architecture markdown under the table, similar to system previews, with “View more” collapse.
+- Prompt improvements:
+  - Expand context window, include top metrics (largest files, main server routes, key client calls).
+  - Add a section “Detected Integration Points” auto‑filled from `integration_map` into each repo’s “Cross‑Repo Relationships”.
+- Cross-repo detection:
+  - Extract Next.js routes more robustly (include dynamic routes and lib/server frameworks).
+  - Capture gRPC/GraphQL patterns.
+
+### Test coverage to add/update
+
+- New file download endpoint:
+  - GET `/api/system/artifacts/file` returns 200 and correct content for known files; 404 for invalid or traversal attempts.
+- Reuse behavior:
+  - On second `POST /api/analyze/multi` with same inputs, ensure system dir not re‑written (timestamps unchanged) unless `force=true`.
+- Frontend link correctness:
+  - Smoke test that system page receives URLs (not filesystem paths) and links load via the proxy route.
+
+### Acceptance criteria
+
+- System page at `/system/[systemId]`:
+  - Shows non-empty system architecture preview if integration files exist.
+  - All download links for system and per-repo artifacts initiate a file download via HTTP (no broken links).
+  - Per‑repo architecture previews render when available.
+- Persistence:
+  - Running multi-analyze twice with the same inputs uses cached artifacts (fast response) and preserves earlier content.
+  - Setting `force=true` regenerates content.
+- Quality:
+  - Per-repo architecture markdown contains actual content when model calls succeed; placeholders occur only on genuine model failure.
+  - Cross-repo relationships appear in both system-level and per-repo docs when edges are detected.
+
+### Verification
+
+- Backend
+  - Multi-repo tests pass: `test/test_api_multi_analyze.py`, `test/test_cross_repo_detection.py`, `test/test_cross_repo_integration_endpoint.py`.
+  - Manual: call `GET /api/system/artifacts?systemId=<id>` and confirm `*_url` fields exist; hit those URLs and receive files.
+- Frontend
+  - Visit `/system/<systemId>`; verify per‑repo download links and previews render, and system downloads work.
+
+### Backward compatibility and env
+
+- `SERVER_BASE_URL` must be set for Next.js proxies in production; falls back to `http://localhost:8001` locally.
+- Existing single-repo wiki cache unchanged.
+
+### Rollout notes
+
+- Make sure `SERVER_BASE_URL` is set in the Next app env so the new proxy route works in all environments.
+- Consider gating LLM calls behind configured provider and model. If unset, surface a clear error instead of silently falling back to scaffolds.
+
+- I’ve validated where the current behavior breaks and proposed concrete changes for backend endpoints, manifest caching, and UI link updates. If you want, I can implement these edits now, then run the test suite to ensure green.
+
+- Implement core fixes:
+  - Add file-serving endpoint and Next proxy, switch UI links to URLs.
+  - Persist `per_repo.json`; reuse if artifacts exist; support `force`.
+  - Slightly raise excerpt limits for better initial quality.
+
+- After that, we can iterate on deeper prompt and detection improvements.
+
+- Fixed scope and impact:
+  - Add `GET /api/system/artifacts/file` and proxy route; update links in `src/app/system/[systemId]/page.tsx` to use URLs.
+  - Persist `per_repo.json` in `~/.adalflow/systemdocs/system_<id>/` and load it for UI.
+  - Optional: add `force` param to `POST /api/analyze/multi` to control regeneration.

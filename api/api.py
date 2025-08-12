@@ -12,6 +12,8 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 import google.generativeai as genai
 import asyncio
+from pathlib import Path
+from fastapi.responses import FileResponse
 
 # Configure logging
 from api.logging_config import setup_logging
@@ -332,6 +334,7 @@ class MultiRepoAnalyzeRequest(BaseModel):
     excluded_files: Optional[str] = None
     included_dirs: Optional[str] = None
     included_files: Optional[str] = None
+    force: Optional[bool] = False
 
 class PerRepoArtifacts(BaseModel):
     owner: str
@@ -394,17 +397,74 @@ def write_text(path: str, content: str) -> None:
     with open(path, 'w', encoding='utf-8') as f:
         f.write(content)
 
+def _validate_repo_input(r: RepoInfo) -> None:
+    # Allow only known types
+    from api.generated.repo_types import REPO_TYPES
+    if (r.type or '').lower() not in REPO_TYPES:
+        raise HTTPException(status_code=400, detail=f"Unsupported repo type: {r.type}")
+    # Owner/repo pattern for non-local
+    if (r.type or '').lower() != 'local':
+        import re
+        owner_ok = re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", (r.owner or '')) is not None
+        repo_ok = re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", (r.repo or '')) is not None
+        if not (owner_ok and repo_ok):
+            raise HTTPException(status_code=400, detail="Invalid owner or repo name pattern")
+    else:
+        # Local path safe check
+        lp = (r.localPath or '').strip()
+        if not lp:
+            raise HTTPException(status_code=400, detail="local type requires localPath")
+        # Disallow parent refs
+        if ".." in lp:
+            raise HTTPException(status_code=400, detail="localPath contains invalid traversal")
+
+
 @app.post("/api/analyze/multi", response_model=MultiRepoAnalyzeResponse)
 async def analyze_multiple_repos(req: MultiRepoAnalyzeRequest):
     # Validate
     if not req.repos or len(req.repos) == 0:
         raise HTTPException(status_code=400, detail="No repositories provided")
 
+    # Basic validation per repo
+    for r in req.repos:
+        _validate_repo_input(r)
+
     system_id = compute_system_id(req.repos, req.language or 'en')
     sys_dir = get_system_dir(system_id)
     per_repo: List[PerRepoArtifacts] = []
     errors: List[AnalysisError] = []
     system_start = time.monotonic()
+
+    # Fast-path reuse when artifacts already exist and no force requested
+    try:
+        manifest_path = os.path.join(sys_dir, "per_repo.json")
+        integration_map_path = os.path.join(sys_dir, "integration_map.json")
+        interactions_mmd_path = os.path.join(sys_dir, "interactions.mmd")
+        architecture_system_md_path = os.path.join(sys_dir, "architecture_system.md")
+        if not (req.force is True):
+            if all(os.path.exists(p) for p in [manifest_path, integration_map_path, interactions_mmd_path, architecture_system_md_path]):
+                try:
+                    with open(manifest_path, 'r', encoding='utf-8') as f:
+                        items = json.load(f)
+                        # Validate and coerce to models
+                        per_repo = [PerRepoArtifacts(**item) for item in items]
+                    resp = MultiRepoAnalyzeResponse(
+                        systemId=system_id,
+                        per_repo=per_repo,
+                        system=SystemArtifacts(
+                            integration_map_path=integration_map_path,
+                            interactions_mmd_path=interactions_mmd_path,
+                            architecture_system_md_path=architecture_system_md_path,
+                        ),
+                        partial=False,
+                        errors=[]
+                    )
+                    return resp
+                except Exception:
+                    # Fall through to regenerate
+                    pass
+    except Exception:
+        pass
 
     # Sequential per-repo analysis using artifact pipeline
     for r in req.repos:
@@ -450,6 +510,12 @@ async def analyze_multiple_repos(req: MultiRepoAnalyzeRequest):
     write_text(interactions_mmd, interactions_mmd_str)
     write_text(architecture_system_md, architecture_md_str)
 
+    # Persist per-repo manifest for reuse
+    try:
+        write_text(os.path.join(sys_dir, "per_repo.json"), json.dumps([p.model_dump() for p in per_repo], indent=2))
+    except Exception:
+        pass
+
     resp = MultiRepoAnalyzeResponse(
         systemId=system_id,
         per_repo=per_repo,
@@ -476,7 +542,8 @@ async def get_system_artifacts(systemId: str = Query(..., alias="systemId")):
         try:
             if os.path.exists(path):
                 with open(path, 'r', encoding='utf-8') as f:
-                    return f.read()
+                    # Cap previews to 64KB
+                    return f.read(64 * 1024)
         except Exception:
             return default
         return default
@@ -486,43 +553,126 @@ async def get_system_artifacts(systemId: str = Query(..., alias="systemId")):
         "interactions_mmd": _read(interactions_mmd)
     }
 
-    # Gather per-repo artifacts present in dir
+    # Add timestamps and sizes for basic preview hints
+    def _stat_info(path: str):
+        try:
+            if os.path.exists(path):
+                st = os.stat(path)
+                return {
+                    "exists": True,
+                    "last_modified": int(st.st_mtime),
+                    "size": int(st.st_size),
+                }
+        except Exception:
+            pass
+        return {"exists": False}
+
+    # Gather per-repo artifacts (prefer manifest if present)
     per_repo: List[Dict[str, Any]] = []
-    try:
-        for fname in os.listdir(sys_dir):
-            if not isinstance(fname, str):
-                continue
-            if fname.startswith("architecture_") and fname.endswith(".md") and not fname.startswith("architecture_system"):
-                base = fname[len("architecture_"):-3]
-                owner_repo = base
-                # Attempt to split owner_repo back
-                parts = owner_repo.split('_', 1)
-                owner = parts[0] if len(parts) > 0 else ""
-                repo = parts[1] if len(parts) > 1 else ""
-                per_repo.append({
-                    "owner": owner,
-                    "repo": repo,
-                    "repo_type": "",
-                    "architecture_md_path": os.path.join(sys_dir, fname),
-                    "architecture_mmd_path": os.path.join(sys_dir, f"architecture_{owner_repo}.mmd"),
-                    "function_hierarchy_json_path": os.path.join(sys_dir, f"function_hierarchy_{owner_repo}.json"),
-                    "function_summaries_json_path": os.path.join(sys_dir, f"function_summaries_{owner_repo}.json"),
-                    "stakeholders_json_path": os.path.join(sys_dir, f"stakeholders_{owner_repo}.json"),
-                    "business_logic_json_path": os.path.join(sys_dir, f"business-logic_{owner_repo}.json"),
-                })
-    except Exception:
-        pass
+    manifest_path = os.path.join(sys_dir, "per_repo.json")
+    used_manifest = False
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, 'r', encoding='utf-8') as f:
+                items = json.load(f)
+                if isinstance(items, list):
+                    per_repo = items
+                    used_manifest = True
+        except Exception:
+            per_repo = []
+    if not per_repo:
+        try:
+            for fname in os.listdir(sys_dir):
+                if not isinstance(fname, str):
+                    continue
+                if fname.startswith("architecture_") and fname.endswith(".md") and not fname.startswith("architecture_system"):
+                    base = fname[len("architecture_"):-3]
+                    owner_repo = base
+                    parts = owner_repo.split('_', 1)
+                    owner = parts[0] if len(parts) > 0 else ""
+                    repo = parts[1] if len(parts) > 1 else ""
+                    per_repo.append({
+                        "owner": owner,
+                        "repo": repo,
+                        "repo_type": "",
+                        "architecture_md_path": os.path.join(sys_dir, fname),
+                        "architecture_mmd_path": os.path.join(sys_dir, f"architecture_{owner_repo}.mmd"),
+                        "function_hierarchy_json_path": os.path.join(sys_dir, f"function_hierarchy_{owner_repo}.json"),
+                        "function_summaries_json_path": os.path.join(sys_dir, f"function_summaries_{owner_repo}.json"),
+                        "stakeholders_json_path": os.path.join(sys_dir, f"stakeholders_{owner_repo}.json"),
+                        "business_logic_json_path": os.path.join(sys_dir, f"business-logic_{owner_repo}.json"),
+                    })
+        except Exception:
+            pass
+
+    # For UI download links, add proxy URLs for each artifact
+    def _to_url(filename: str) -> str:
+        return f"/api/system/artifacts/file?systemId={systemId}&file={filename}"
+
+    def _add_urls(entry: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(entry)
+        try:
+            if entry.get("architecture_md_path"):
+                out["architecture_md_url"] = _to_url(os.path.basename(entry["architecture_md_path"]))
+                # Add a small preview for UI (up to 32KB)
+                try:
+                    with open(entry["architecture_md_path"], 'r', encoding='utf-8') as f:
+                        out["architecture_md_preview"] = f.read(32 * 1024)
+                except Exception:
+                    pass
+            if entry.get("architecture_mmd_path"):
+                out["architecture_mmd_url"] = _to_url(os.path.basename(entry["architecture_mmd_path"]))
+            if entry.get("function_hierarchy_json_path"):
+                out["function_hierarchy_json_url"] = _to_url(os.path.basename(entry["function_hierarchy_json_path"]))
+            if entry.get("function_summaries_json_path"):
+                out["function_summaries_json_url"] = _to_url(os.path.basename(entry["function_summaries_json_path"]))
+            if entry.get("stakeholders_json_path"):
+                out["stakeholders_json_url"] = _to_url(os.path.basename(entry["stakeholders_json_path"]))
+            if entry.get("business_logic_json_path"):
+                out["business_logic_json_url"] = _to_url(os.path.basename(entry["business_logic_json_path"]))
+        except Exception:
+            pass
+        return out
+
+    per_repo_with_urls = [_add_urls(p) for p in per_repo]
 
     return {
         "systemId": systemId,
-        "per_repo": per_repo,
+        "per_repo": per_repo_with_urls,
         "system": {
             "integration_map_path": integration_map,
             "interactions_mmd_path": interactions_mmd,
-            "architecture_system_md_path": architecture_system_md
+            "architecture_system_md_path": architecture_system_md,
+            "interactions_mmd_url": _to_url("interactions.mmd"),
+            "architecture_system_md_url": _to_url("architecture_system.md"),
         },
-        "previews": previews
+        "previews": previews,
+        "meta": {
+            "integration_map": _stat_info(integration_map),
+            "interactions_mmd": _stat_info(interactions_mmd),
+            "architecture_system_md": _stat_info(architecture_system_md),
+        }
     }
+
+
+@app.get("/api/system/artifacts/file")
+async def get_system_artifact_file(systemId: str = Query(...), file: str = Query(...)):
+    """Serve an artifact file for a system id in a safe manner."""
+    base = Path(get_system_dir(systemId)).resolve()
+    target = (base / file).resolve()
+    # Prevent traversal
+    if not str(target).startswith(str(base)) or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    # Guess media type
+    media = "application/octet-stream"
+    if file.endswith(".md"):
+        media = "text/markdown"
+    elif file.endswith(".mmd") or file.endswith(".mermaid"):
+        media = "text/plain"
+    elif file.endswith(".json"):
+        media = "application/json"
+    return FileResponse(str(target), media_type=media, filename=file)
 
 def generate_markdown_export(repo_url: str, pages: List[WikiPage]) -> str:
     """

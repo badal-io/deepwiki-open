@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { RepoType } from '@/types/generated/repoTypes';
 
 const TARGET_SERVER_BASE_URL = process.env.SERVER_BASE_URL || 'http://localhost:8001';
 
-export type RepoType = 'github' | 'gitlab' | 'bitbucket' | 'local' | 'web';
 export type RepoInput = {
   owner: string;
   repo: string;

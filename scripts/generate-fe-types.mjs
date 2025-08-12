@@ -13,8 +13,10 @@ function main() {
     process.exit(1)
   }
   const data = JSON.parse(fs.readFileSync(src, 'utf8'))
-  const values = (data.repoTypes || []).map((v) => `'${v}'`).join(' | ')
-  const content = `// AUTO-GENERATED. Do not edit manually.\nexport type RepoType = ${values};\nexport const REPO_TYPES = [${values}] as const;\n`
+  const arr = (data.repoTypes || []).map((v) => `'${v}'`)
+  const union = arr.join(' | ')
+  const arrayLiteral = arr.join(', ')
+  const content = `// AUTO-GENERATED. Do not edit manually.\nexport type RepoType = ${union};\nexport const REPO_TYPES = [${arrayLiteral}] as const;\n`
   ensure(path.dirname(dst))
   fs.writeFileSync(dst, content, 'utf8')
   console.log('Generated', dst)

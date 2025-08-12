@@ -9,6 +9,8 @@ type SystemArtifacts = {
   integration_map_path: string;
   interactions_mmd_path: string;
   architecture_system_md_path: string;
+  interactions_mmd_url?: string;
+  architecture_system_md_url?: string;
 };
 
 type PerRepoArtifacts = {
@@ -21,6 +23,13 @@ type PerRepoArtifacts = {
   function_summaries_json_path: string;
   stakeholders_json_path: string;
   business_logic_json_path: string;
+  architecture_md_url?: string;
+  architecture_mmd_url?: string;
+  function_hierarchy_json_url?: string;
+  function_summaries_json_url?: string;
+  stakeholders_json_url?: string;
+  business_logic_json_url?: string;
+  architecture_md_preview?: string;
 };
 
 type SystemResponse = {
@@ -40,6 +49,7 @@ export default function SystemDocsPage() {
   const [md, setMd] = useState<string>('');
   const [mmd, setMmd] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+  // no-op state reserved for future UX polish (download progress)
 
   useEffect(() => {
     const run = async () => {
@@ -83,11 +93,25 @@ export default function SystemDocsPage() {
         <div className="bg-[var(--card-bg)] p-4 rounded border border-[var(--border-color)]">
           <h2 className="text-lg font-semibold mb-3">Interactions</h2>
           {mmd ? <Mermaid chart={mmd} /> : <div className="text-sm text-[var(--muted)]">No diagram preview available.</div>}
+          {(data?.system?.interactions_mmd_url || data?.system?.interactions_mmd_path) && (
+            <div className="mt-2">
+              <a className="text-sm text-[var(--accent-primary)] hover:underline" href={data.system.interactions_mmd_url || data.system.interactions_mmd_path} download>
+                Download interactions.mmd
+              </a>
+            </div>
+          )}
         </div>
 
         <div className="bg-[var(--card-bg)] p-4 rounded border border-[var(--border-color)]">
           <h2 className="text-lg font-semibold mb-3">System Architecture</h2>
           {md ? <Markdown content={md} /> : <div className="text-sm text-[var(--muted)]">No markdown preview available.</div>}
+          {(data?.system?.architecture_system_md_url || data?.system?.architecture_system_md_path) && (
+            <div className="mt-2">
+              <a className="text-sm text-[var(--accent-primary)] hover:underline" href={data.system.architecture_system_md_url || data.system.architecture_system_md_path} download>
+                Download architecture_system.md
+              </a>
+            </div>
+          )}
         </div>
 
         <div className="bg-[var(--card-bg)] p-4 rounded border border-[var(--border-color)]">
@@ -110,23 +134,47 @@ export default function SystemDocsPage() {
                     <td className="py-2 pr-3">{`${p.repo_type}:${p.owner}/${p.repo}`}</td>
                     <td className="py-2 pr-3">
                       <div className="flex flex-col">
-                        <span className="truncate" title={p.architecture_md_path}>MD</span>
+                        {(p.architecture_md_url || p.architecture_md_path) ? (
+                          <a className="text-[var(--accent-primary)] hover:underline truncate" href={p.architecture_md_url || p.architecture_md_path} download title={p.architecture_md_url || p.architecture_md_path}>MD</a>
+                        ) : (
+                          <span className="text-[var(--muted)]">Missing</span>
+                        )}
                       </div>
                     </td>
                     <td className="py-2 pr-3">
-                      <span className="truncate" title={p.architecture_mmd_path}>Mermaid</span>
+                      {(p.architecture_mmd_url || p.architecture_mmd_path) ? (
+                        <a className="text-[var(--accent-primary)] hover:underline truncate" href={p.architecture_mmd_url || p.architecture_mmd_path} download title={p.architecture_mmd_url || p.architecture_mmd_path}>Mermaid</a>
+                      ) : (
+                        <span className="text-[var(--muted)]">Missing</span>
+                      )}
                     </td>
                     <td className="py-2 pr-3">
                       <div className="flex flex-col">
-                        <span className="truncate" title={p.function_hierarchy_json_path}>Hierarchy</span>
-                        <span className="truncate" title={p.function_summaries_json_path}>Summaries</span>
+                        {(p.function_hierarchy_json_url || p.function_hierarchy_json_path) ? (
+                          <a className="text-[var(--accent-primary)] hover:underline truncate" href={p.function_hierarchy_json_url || p.function_hierarchy_json_path} download title={p.function_hierarchy_json_url || p.function_hierarchy_json_path}>Hierarchy</a>
+                        ) : (
+                          <span className="text-[var(--muted)]">Hierarchy missing</span>
+                        )}
+                        {(p.function_summaries_json_url || p.function_summaries_json_path) ? (
+                          <a className="text-[var(--accent-primary)] hover:underline truncate" href={p.function_summaries_json_url || p.function_summaries_json_path} download title={p.function_summaries_json_url || p.function_summaries_json_path}>Summaries</a>
+                        ) : (
+                          <span className="text-[var(--muted)]">Summaries missing</span>
+                        )}
                       </div>
                     </td>
                     <td className="py-2 pr-3">
-                      <span className="truncate" title={p.stakeholders_json_path}>Stakeholders</span>
+                      {(p.stakeholders_json_url || p.stakeholders_json_path) ? (
+                        <a className="text-[var(--accent-primary)] hover:underline truncate" href={p.stakeholders_json_url || p.stakeholders_json_path} download title={p.stakeholders_json_url || p.stakeholders_json_path}>Stakeholders</a>
+                      ) : (
+                        <span className="text-[var(--muted)]">Missing</span>
+                      )}
                     </td>
                     <td className="py-2 pr-3">
-                      <span className="truncate" title={p.business_logic_json_path}>Business</span>
+                      {(p.business_logic_json_url || p.business_logic_json_path) ? (
+                        <a className="text-[var(--accent-primary)] hover:underline truncate" href={p.business_logic_json_url || p.business_logic_json_path} download title={p.business_logic_json_url || p.business_logic_json_path}>Business</a>
+                      ) : (
+                        <span className="text-[var(--muted)]">Missing</span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -136,6 +184,34 @@ export default function SystemDocsPage() {
             <div className="text-sm text-[var(--muted)]">No per-repo artifacts.</div>
           )}
         </div>
+
+        {/* Optional per-repo previews */}
+      {data?.per_repo?.length ? (
+        <div className="bg-[var(--card-bg)] p-4 rounded border border-[var(--border-color)]">
+          <h2 className="text-lg font-semibold mb-3">Per-Repo Architecture Previews</h2>
+          <div className="space-y-6">
+            {data.per_repo.map((p, idx) => (
+              <div key={`prev-${idx}`} className="border-t first:border-t-0 border-[var(--border-color)] pt-4">
+                <div className="text-sm font-medium mb-2">{`${p.repo_type || 'repo'}:${p.owner}/${p.repo}`}</div>
+                {p.architecture_md_preview ? (
+                  <div className="prose prose-invert max-w-none text-sm">
+                    <Markdown content={p.architecture_md_preview} />
+                  </div>
+                ) : (
+                  <div className="text-sm text-[var(--muted)]">No preview available.</div>
+                )}
+                <div className="mt-2">
+                  {(p.architecture_md_url || p.architecture_md_path) && (
+                    <a className="text-[var(--accent-primary)] hover:underline text-sm" href={p.architecture_md_url || p.architecture_md_path} download>
+                      Download full architecture.md
+                    </a>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
       </div>
     </div>
   );

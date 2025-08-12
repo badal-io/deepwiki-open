@@ -856,32 +856,187 @@ class DatabaseManager:
 # --- Cross-repo interaction scaffolding ---
 def detect_cross_repo_interactions(per_repo: TList[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    Build a minimal integration map from per-repo artifacts.
+    Build an integration map by scanning each repo's code for:
+    - HTTP client calls (fetch, axios, requests)
+    - HTTP server routes (FastAPI/Starlette, Express)
+    - Event producers/consumers (Kafka, Redis, AMQP) — heuristic only
+    - Shared model names (simple name overlaps across repos)
 
-    For initial implementation, we emit nodes for each repo and leave edges empty.
-    Later, enhance by parsing function summaries and scanning code for HTTP/event interactions.
+    Returns a dict with keys: nodes, edges, shared_models, events
     """
     nodes: TList[Dict[str, Any]] = []
     edges: TList[Dict[str, Any]] = []
+    events: TList[Dict[str, Any]] = []
+    shared_models: TList[Dict[str, Any]] = []
 
+    # Helper: repo node id and local scan path
+    root_path = get_adalflow_default_root_path()
+    repo_to_scanpath: Dict[str, str] = {}
+    repo_to_models: Dict[str, set] = {}
+    servers: Dict[str, TList[Dict[str, Any]]] = {}  # repo -> list of {method, path, file, line}
+    clients: Dict[str, TList[Dict[str, Any]]] = {}  # repo -> list of {method, url, file, line}
+
+    def node_id_for(rtype: str, owner: str, repo: str) -> str:
+        return f"{rtype}:{owner}/{repo}".strip(':')
+
+    # Build nodes and determine scan paths
     for p in per_repo:
         owner = p.get('owner') or ''
         repo = p.get('repo') or ''
-        repo_type = p.get('repo_type') or ''
-        node_id = f"{repo_type}:{owner}/{repo}".strip(':')
-        nodes.append({
-            'id': node_id,
-            'owner': owner,
-            'repo': repo,
-            'type': repo_type or 'service'
-        })
+        repo_type = (p.get('repo_type') or '').lower()
+        nid = node_id_for(repo_type, owner, repo)
+        nodes.append({'id': nid, 'owner': owner, 'repo': repo, 'type': repo_type or 'service'})
+        # Known layout from DatabaseManager: ~/.adalflow/repos/{owner}_{repo}
+        scan_path = os.path.join(root_path, 'repos', f"{owner}_{repo}")
+        if os.path.isdir(scan_path):
+            repo_to_scanpath[nid] = scan_path
+        else:
+            # If not found, skip scanning this repo
+            continue
 
-    return { 'nodes': nodes, 'edges': edges }
+    # Regex patterns
+    import re as _re
+    fetch_re = _re.compile(r"fetch\s*\(\s*(['\"])([^'\"]+)\1", _re.IGNORECASE)
+    axios_call_re = _re.compile(r"axios(?:\.(get|post|put|delete|patch))?\s*\(\s*([^\)]+)\)", _re.IGNORECASE)
+    requests_re = _re.compile(r"requests\.(get|post|put|delete|patch)\s*\(\s*(['\"])([^'\"]+)\2", _re.IGNORECASE)
+    # Server routes
+    fastapi_deco_re = _re.compile(r"@(?:app|router)\.(get|post|put|delete|patch)\(\s*(['\"])([^'\"]+)\2", _re.IGNORECASE)
+    express_route_re = _re.compile(r"app\.(get|post|put|delete|patch)\(\s*(['\"])([^'\"]+)\2", _re.IGNORECASE)
+    # Events (simple)
+    kafka_topic_re = _re.compile(r"send\s*\(\s*(['\"])([^'\"]+)\1")
+    redis_pub_re = _re.compile(r"publish\s*\(\s*(['\"])([^'\"]+)\1", _re.IGNORECASE)
+    amqp_pub_re = _re.compile(r"channel\.publish\s*\(\s*(['\"])([^'\"]+)\1", _re.IGNORECASE)
+    # Model names
+    class_re = _re.compile(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)")
+    interface_re = _re.compile(r"\binterface\s+([A-Za-z_][A-Za-z0-9_]*)")
+    type_re = _re.compile(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*")
+
+    code_exts = ('.ts', '.tsx', '.js', '.jsx', '.py')
+
+    def _rel(path: str, base: str) -> str:
+        try:
+            return os.path.relpath(path, base)
+        except Exception:
+            return path
+
+    # Scan repos
+    for nid, base in repo_to_scanpath.items():
+        clients[nid] = []
+        servers[nid] = []
+        repo_to_models[nid] = set()
+        for fp in glob.glob(f"{base}/**/*", recursive=True):
+            if not fp.endswith(code_exts):
+                continue
+            try:
+                with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+                    lines = f.readlines()
+            except Exception:
+                continue
+            for lineno, line in enumerate(lines, start=1):
+                # Clients
+                m = fetch_re.search(line)
+                if m:
+                    url = m.group(2).strip()
+                    clients[nid].append({'method': 'GET', 'url': url, 'file': _rel(fp, base), 'line': lineno, 'evidence': line.strip()})
+                m = axios_call_re.search(line)
+                if m:
+                    meth = (m.group(1) or '').upper() or 'GET'
+                    arg = m.group(2)
+                    # try to pull first string literal as url
+                    um = _re.search(r"(['\"])([^'\"]+)\1", arg)
+                    url = um.group(2) if um else arg.strip()
+                    clients[nid].append({'method': meth, 'url': url, 'file': _rel(fp, base), 'line': lineno, 'evidence': line.strip()})
+                m = requests_re.search(line)
+                if m:
+                    meth = (m.group(1) or '').upper()
+                    url = m.group(3).strip()
+                    clients[nid].append({'method': meth, 'url': url, 'file': _rel(fp, base), 'line': lineno, 'evidence': line.strip()})
+
+                # Servers
+                m = fastapi_deco_re.search(line)
+                if m:
+                    meth = (m.group(1) or '').upper()
+                    path = m.group(3)
+                    servers[nid].append({'method': meth, 'path': path, 'file': _rel(fp, base), 'line': lineno, 'evidence': line.strip()})
+                m = express_route_re.search(line)
+                if m:
+                    meth = (m.group(1) or '').upper()
+                    path = m.group(3)
+                    servers[nid].append({'method': meth, 'path': path, 'file': _rel(fp, base), 'line': lineno, 'evidence': line.strip()})
+
+                # Events (producer/consumer unknown; mark generic)
+                for rx, etype in ((kafka_topic_re, 'kafka'), (redis_pub_re, 'redis'), (amqp_pub_re, 'amqp')):
+                    mm = rx.search(line)
+                    if mm:
+                        topic = mm.group(2)
+                        events.append({'repo': nid, 'system': etype, 'topic': topic, 'file': _rel(fp, base), 'line': lineno})
+
+                # Models
+                for rx in (class_re, interface_re, type_re):
+                    mm = rx.search(line)
+                    if mm:
+                        repo_to_models[nid].add(mm.group(1))
+
+        # Next.js API routes (derive from file path)
+        for route_file in glob.glob(f"{base}/src/app/api/**/route.ts", recursive=True):
+            rel = _rel(route_file, base)
+            # derive path after src/app
+            try:
+                idx = rel.index("src/app/")
+                sub = rel[idx + len("src/app/"):]
+                # remove /route.ts
+                if sub.endswith('/route.ts'):
+                    sub = sub[:-len('/route.ts')]
+                path = '/' + sub
+                servers[nid].append({'method': 'GET', 'path': path, 'file': rel, 'line': 1, 'evidence': 'Next.js route'})
+            except Exception:
+                pass
+
+    # Match clients to servers by path suffix (ignore host), case-sensitive path
+    def _extract_path(url: str) -> str:
+        if not url:
+            return ''
+        if url.startswith('http://') or url.startswith('https://'):
+            try:
+                from urllib.parse import urlparse
+                return urlparse(url).path or '/'
+            except Exception:
+                return url
+        return url
+
+    for src_repo, cl in clients.items():
+        for c in cl:
+            cpath = _extract_path(c['url'])
+            for dst_repo, sv in servers.items():
+                for s in sv:
+                    if not cpath or not s.get('path'):
+                        continue
+                    if cpath == s['path'] or cpath.endswith(s['path']) or s['path'].endswith(cpath):
+                        edges.append({
+                            'type': 'http',
+                            'from': src_repo,
+                            'to': dst_repo,
+                            'method': c.get('method') or s.get('method'),
+                            'endpoint': s['path'],
+                            'client_evidence': {'file': c['file'], 'line': c['line'], 'code': c['evidence']},
+                            'server_evidence': {'file': s['file'], 'line': s['line'], 'code': s['evidence']},
+                        })
+
+    # Shared models by simple name overlap
+    nid_list = list(repo_to_models.keys())
+    for i in range(len(nid_list)):
+        for j in range(i + 1, len(nid_list)):
+            a, b = nid_list[i], nid_list[j]
+            inter = sorted(list(repo_to_models[a].intersection(repo_to_models[b])))
+            if inter:
+                shared_models.append({'between': [a, b], 'models': inter})
+
+    return { 'nodes': nodes, 'edges': edges, 'events': events, 'shared_models': shared_models }
 
 
 def generate_interactions_mermaid(integration_map: Dict[str, Any]) -> str:
     """
-    Produce a simple Mermaid graph based on nodes and edges.
+    Produce Mermaid diagrams: a simple graph and a lightweight sequence for top edges.
     """
     nodes = integration_map.get('nodes', [])
     edges = integration_map.get('edges', [])
@@ -895,12 +1050,29 @@ def generate_interactions_mermaid(integration_map: Dict[str, Any]) -> str:
     for e in edges:
         src = (e.get('from', '') or '').replace(':', '_').replace('/', '_')
         dst = (e.get('to', '') or '').replace(':', '_').replace('/', '_')
-        label = e.get('endpoint') or e.get('event') or e.get('type') or ''
+        label = (e.get('method') or '') + ' ' + (e.get('endpoint') or e.get('event') or e.get('type') or '')
         if src and dst:
             if label:
                 lines.append(f"  {src}-->{dst}:::edgeText")
             else:
                 lines.append(f"  {src}-->{dst}")
+    # Add a sequence diagram for up to 5 edges
+    if edges:
+        lines.append("")
+        lines.append("sequenceDiagram")
+        seen_pairs = set()
+        for e in edges[:5]:
+            src = e.get('from', '')
+            dst = e.get('to', '')
+            key = (src, dst)
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            method = e.get('method') or ''
+            endpoint = e.get('endpoint') or e.get('event') or ''
+            lines.append(f"  participant {src.replace(':','_').replace('/','_')} as {src}")
+            lines.append(f"  participant {dst.replace(':','_').replace('/','_')} as {dst}")
+            lines.append(f"  {src.replace(':','_').replace('/','_')}->>{dst.replace(':','_').replace('/','_')}: {method} {endpoint}")
     return "\n".join(lines)
 
 
@@ -952,7 +1124,7 @@ def _csv_to_list(value: Any) -> TList[str]:
         return []
 
 
-def _build_files_excerpt(documents: TList[Document], max_files: int = 10, max_chars_per_file: int = 800) -> str:
+def _build_files_excerpt(documents: TList[Document], max_files: int = 30, max_chars_per_file: int = 1500) -> str:
     lines: TList[str] = []
     if not documents:
         return "(no files indexed)"
@@ -967,6 +1139,49 @@ def _build_files_excerpt(documents: TList[Document], max_files: int = 10, max_ch
         except Exception:
             continue
     return "\n".join(lines)
+
+
+def _ensure_repo_id_format(raw_id: Any, repo_prefix: str) -> str:
+    try:
+        text = str(raw_id or "").strip()
+        if not text:
+            return f"{repo_prefix}::README.md#root"
+        # Remove accidental whitespace
+        text = text.replace(" ", "")
+        # Ensure prefix
+        if not text.startswith(f"{repo_prefix}::"):
+            # If text already contains '::', take the part after it
+            if "::" in text:
+                _, rest = text.split("::", 1)
+                text = f"{repo_prefix}::{rest}"
+            else:
+                text = f"{repo_prefix}::{text}"
+        # Ensure file#symbol anchor exists
+        after = text.split("::", 1)[1]
+        if "#" not in after or after.endswith("#"):
+            # Default anchor
+            if after:
+                if after.endswith("#"):
+                    after = after + "root"
+            else:
+                after = "README.md#root"
+            text = f"{repo_prefix}::{after}"
+        return text
+    except Exception:
+        return f"{repo_prefix}::README.md#root"
+
+
+def _normalize_hierarchy_nodes(nodes: TList[Dict[str, Any]], repo_prefix: str) -> None:
+    if not isinstance(nodes, list):
+        return
+    for n in nodes:
+        try:
+            if isinstance(n, dict):
+                n["id"] = _ensure_repo_id_format(n.get("id"), repo_prefix)
+                if "children" in n:
+                    _normalize_hierarchy_nodes(n.get("children") or [], repo_prefix)
+        except Exception:
+            continue
 
 
 def generate_per_repo_artifacts(repo, req):
@@ -1096,15 +1311,46 @@ def generate_per_repo_artifacts(repo, req):
     # Call LLMs with graceful fallbacks
     arch_md_content = _call_llm(arch_prompt)
     if not arch_md_content or "# Architecture" not in arch_md_content:
-        # Ensure required structure exists even without LLM
+        # Localized headings fallback
+        headings_by_lang: Dict[str, Dict[str, str]] = {
+            "en": {
+                "title": "Architecture",
+                "overview": "Overview",
+                "key_modules": "Key Modules",
+                "data_flows": "Data Flows",
+                "infra": "Infra/Config",
+                "risks": "Risks/Gaps",
+                "cross": "Cross-Repo Relationships",
+            },
+            "es": {
+                "title": "Arquitectura",
+                "overview": "Resumen",
+                "key_modules": "Módulos Clave",
+                "data_flows": "Flujos de Datos",
+                "infra": "Infra/Config",
+                "risks": "Riesgos/Brechas",
+                "cross": "Relaciones Entre Repos",
+            },
+            "fr": {
+                "title": "Architecture",
+                "overview": "Aperçu",
+                "key_modules": "Modules Clés",
+                "data_flows": "Flux de Données",
+                "infra": "Infra/Config",
+                "risks": "Risques/Lacunes",
+                "cross": "Relations Inter-Repos",
+            },
+        }
+        lang = (language or "en").lower()
+        h = headings_by_lang.get(lang, headings_by_lang["en"])
         arch_md_content = (
-            f"# Architecture — {repo_prefix}\n\n"
-            f"## Overview\n\nDocuments indexed: {len(documents)}\n\n"
-            f"## Key Modules\n\n- ...\n\n"
-            f"## Data Flows\n\n- ...\n\n"
-            f"## Infra/Config\n\n- ...\n\n"
-            f"## Risks/Gaps\n\n- ...\n\n"
-            f"## Cross-Repo Relationships\n\n- (to be enriched)\n"
+            f"# {h['title']} — {repo_prefix}\n\n"
+            f"## {h['overview']}\n\nDocuments indexed: {len(documents)}\n\n"
+            f"## {h['key_modules']}\n\n- ...\n\n"
+            f"## {h['data_flows']}\n\n- ...\n\n"
+            f"## {h['infra']}\n\n- ...\n\n"
+            f"## {h['risks']}\n\n- ...\n\n"
+            f"## {h['cross']}\n\n- (to be enriched)\n"
         )
 
     arch_mmd_content = f"graph TD\n  A[{repo_prefix}]-->B[Key Modules]\n  A-->C[Data Flows]\n"
@@ -1133,25 +1379,29 @@ def generate_per_repo_artifacts(repo, req):
                 {"id": f"{repo_prefix}::README.md#root", "type": "module", "children": []}
             ],
         }
-    # Enforce repo prefix on IDs
-    try:
-        for n in func_h_json.get("nodes", []):
-            nid = n.get("id", "")
-            if nid and not nid.startswith(f"{repo_prefix}::"):
-                n["id"] = f"{repo_prefix}::{nid}"
-    except Exception:
-        pass
+    # Enforce exact ID format recursively
+    _normalize_hierarchy_nodes(func_h_json.get("nodes", []), repo_prefix)
 
     # Function summaries
     func_s_text = _call_llm(func_s_prompt)
     func_s_json = _safe_json_parse(func_s_text)
     if not func_s_json:
-        func_s_json = {"repo": repo_prefix, "functions": {}}
+        func_s_json = {
+            "repo": repo_prefix,
+            "functions": {
+                f"{repo_prefix}::README.md#root": {
+                    "summary": "Root module placeholder",
+                    "params": [],
+                    "returns": "",
+                    "usages": []
+                }
+            }
+        }
     try:
         funcs = func_s_json.setdefault("functions", {})
         fixed_funcs: Dict[str, Any] = {}
         for fid, fval in funcs.items():
-            key = fid if fid.startswith(f"{repo_prefix}::") else f"{repo_prefix}::{fid}"
+            key = _ensure_repo_id_format(fid, repo_prefix)
             fixed_funcs[key] = fval
         func_s_json["functions"] = fixed_funcs
     except Exception:

@@ -1,4 +1,5 @@
 'use client';
+import type { RepoType } from '@/types/generated/repoTypes';
 
 import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
@@ -201,13 +202,13 @@ export default function Home() {
   const parseRepositoryInput = (input: string): {
     owner: string,
     repo: string,
-    type: string,
+    type: RepoType,
     fullPath?: string,
     localPath?: string
   } | null => {
     input = input.trim();
 
-    let owner = '', repo = '', type = 'github', fullPath;
+    let owner = '', repo = '', type: RepoType = 'github', fullPath;
     let localPath: string | undefined;
 
     // Handle Windows absolute paths (e.g., C:\path\to\folder)
@@ -236,8 +237,6 @@ export default function Home() {
         type = 'gitlab';
       } else if (domain?.includes('bitbucket.org') || domain?.includes('bitbucket.')) {
         type = 'bitbucket';
-      } else {
-        type = 'web'; // fallback for other git hosting services
       }
 
       fullPath = extractUrlPath(input)?.replace(/\.git$/, '');
