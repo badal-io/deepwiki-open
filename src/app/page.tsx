@@ -10,6 +10,7 @@ import ConfigurationModal from '@/components/ConfigurationModal';
 import ProcessedProjects from '@/components/ProcessedProjects';
 import { extractUrlPath, extractUrlDomain } from '@/utils/urlDecoder';
 import { useProcessedProjects } from '@/hooks/useProcessedProjects';
+import { nanoid } from 'nanoid';
 
 import { useLanguage } from '@/contexts/LanguageContext';
 
@@ -76,6 +77,8 @@ export default function Home() {
   };
 
   const [repositoryInput, setRepositoryInput] = useState('https://github.com/AsyncFuncAI/deepwiki-open');
+  // Multi-repo inputs
+  const [repoInputs, setRepoInputs] = useState<{ id: string; value: string }[]>([{ id: nanoid(), value: '' }]);
 
   const REPO_CONFIG_CACHE_KEY = 'deepwikiRepoConfigCache';
 
@@ -108,11 +111,32 @@ export default function Home() {
   const handleRepositoryInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const newRepoUrl = e.target.value;
     setRepositoryInput(newRepoUrl);
+    // Keep first multi-repo row in sync with the primary input
+    setRepoInputs(prev => {
+      if (prev.length === 0) return [{ id: nanoid(), value: newRepoUrl }];
+      const copy = [...prev];
+      copy[0] = { ...copy[0], value: newRepoUrl };
+      return copy;
+    });
     if (newRepoUrl.trim() === "") {
       // Optionally reset fields if input is cleared
     } else {
-        loadConfigFromCache(newRepoUrl);
+      loadConfigFromCache(newRepoUrl);
     }
+  };
+
+  // Multi-repo handlers
+  const addRepoInput = () => setRepoInputs(prev => [...prev, { id: nanoid(), value: '' }]);
+  const removeRepoInput = (id: string) => setRepoInputs(prev => prev.filter(r => r.id !== id));
+  const updateRepoInput = (id: string, value: string) => setRepoInputs(prev => prev.map(r => (r.id === id ? { ...r, value } : r)));
+
+  const validateRepoInputs = (inputs: string[]): { ok: boolean; errors: string[] } => {
+    const errors: string[] = [];
+    inputs.forEach((raw, idx) => {
+      const parsed = parseRepositoryInput(raw || '');
+      if (!parsed) errors.push(`Row ${idx + 1}: Invalid repository input`);
+    });
+    return { ok: errors.length === 0, errors };
   };
 
   useEffect(() => {
@@ -223,8 +247,10 @@ export default function Home() {
         owner = parts[parts.length - 2] || '';
       }
     }
+    
     // Unsupported URL formats
     else {
+      console.log('parsedRepo', { owner, repo, type, fullPath, localPath });
       console.error('Unsupported URL format:', input);
       return null;
     }
@@ -250,10 +276,16 @@ export default function Home() {
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    // Determine if multi-repo submission
+    const inputs = repoInputs.map(r => (r.value || '').trim()).filter(v => v.length > 0);
+    if (inputs.length > 1) {
+      // Multi-repo: bypass config modal and trigger system docs generation
+      void handleGenerateSystemDocs();
+      return;
+    }
 
-    // Parse repository input to validate
+    // Single-repo flow: Parse repository input to validate
     const parsedRepo = parseRepositoryInput(repositoryInput);
-
     if (!parsedRepo) {
       setError('Invalid repository format. Use "owner/repo", GitHub/GitLab/BitBucket URL, or a local folder path like "/path/to/folder" or "C:\\path\\to\\folder".');
       return;
@@ -390,6 +422,107 @@ export default function Home() {
     // The isSubmitting state will be reset when the component unmounts during navigation
   };
 
+  // Generate system docs for multiple repos
+  const handleGenerateSystemDocs = async () => {
+    // Check authorization code
+    const validation = await validateAuthCode();
+    if (!validation) {
+      setError(`Failed to validate the authorization code`);
+      console.error(`Failed to validate the authorization code`);
+      setIsConfigModalOpen(false);
+      return;
+    }
+
+    if (isSubmitting) return;
+
+    // Collect and validate inputs
+    const inputs = repoInputs.map(r => r.value).filter(v => v && v.trim().length > 0);
+    const validationResult = validateRepoInputs(inputs);
+    if (!validationResult.ok) {
+      setError(validationResult.errors.join('\n'));
+      return;
+    }
+
+    // Cache per-URL config like single flow
+    try {
+      const existingConfigs = JSON.parse(localStorage.getItem(REPO_CONFIG_CACHE_KEY) || '{}');
+      inputs.forEach(url => {
+        const configToSave = {
+          selectedLanguage,
+          isComprehensiveView,
+          provider,
+          model,
+          isCustomModel,
+          customModel,
+          selectedPlatform,
+          excludedDirs,
+          excludedFiles,
+          includedDirs,
+          includedFiles,
+        };
+        existingConfigs[url.trim()] = configToSave;
+      });
+      localStorage.setItem(REPO_CONFIG_CACHE_KEY, JSON.stringify(existingConfigs));
+    } catch (e) {
+      console.error('Error saving config to localStorage:', e);
+    }
+
+    setIsSubmitting(true);
+    setError(null);
+
+    // Build request
+    type RepoType = 'github' | 'gitlab' | 'bitbucket' | 'local' | 'web';
+    const repos = inputs.map(url => {
+      const parsed = parseRepositoryInput(url)!;
+      const repoType: RepoType = (parsed.type as RepoType) || 'github';
+      const isLocal = repoType === 'local';
+      return {
+        owner: isLocal ? 'local' : parsed.owner,
+        repo: isLocal ? (parsed.localPath?.split(/[\\/]/).filter(Boolean).pop() || 'local-repo') : parsed.repo,
+        type: (isLocal ? 'local' : (selectedPlatform as RepoType)) as RepoType,
+        token: accessToken || null,
+        localPath: parsed.localPath || null,
+        repoUrl: isLocal ? null : url
+      };
+    });
+
+    const body = {
+      repos,
+      language: selectedLanguage,
+      provider,
+      model: isCustomModel && customModel ? customModel : model,
+      excluded_dirs: excludedDirs || null,
+      excluded_files: excludedFiles || null,
+      included_dirs: includedDirs || null,
+      included_files: includedFiles || null,
+    };
+
+    try {
+      const resp = await fetch('/api/analyze/multi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        // Backend returns 400 with systemId and errors for all-fail
+        if (data && data.systemId) {
+          router.push(`/system/${data.systemId}`);
+        }
+        setError(data?.error || data?.message || 'Failed to analyze repositories');
+        setIsSubmitting(false);
+        return;
+      }
+      const systemId: string = data.systemId;
+      router.push(`/system/${systemId}`);
+    } catch (e) {
+      console.error('Error calling multi-analyze:', e);
+      setError('Unexpected error while analyzing repositories');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   return (
     <div className="h-screen paper-texture p-4 md:p-8 flex flex-col">
       <header className="max-w-6xl mx-auto mb-6 h-fit w-full">
@@ -415,13 +548,13 @@ export default function Home() {
 
           <form onSubmit={handleFormSubmit} className="flex flex-col gap-3 w-full max-w-3xl">
             {/* Repository URL input and submit button */}
-            <div className="flex flex-col sm:flex-row gap-2">
-              <div className="relative flex-1">
+            <div className="flex flex-col gap-2">
+              <div className="relative w-full">
                 <input
                   type="text"
                   value={repositoryInput}
                   onChange={handleRepositoryInputChange}
-                  placeholder={t('form.repoPlaceholder') || "owner/repo, GitHub/GitLab/BitBucket URL, or local folder path"}
+                  placeholder={t('form.repoPlaceholder') || "owner/repo or GitHub/GitLab/Bitbucket URL"}
                   className="input-japanese block w-full pl-10 pr-3 py-2.5 border-[var(--border-color)] rounded-lg bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
                 />
                 {error && (
@@ -430,13 +563,46 @@ export default function Home() {
                   </div>
                 )}
               </div>
-              <button
-                type="submit"
-                className="btn-japanese px-6 py-2.5 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
-                disabled={isSubmitting}
-              >
-                {isSubmitting ? t('common.processing') : t('common.generateWiki')}
-              </button>
+
+              {/* Additional repo rows shown under the main input */}
+              {repoInputs.slice(1).map((row) => (
+                <div key={row.id} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={row.value}
+                    onChange={(e) => updateRepoInput(row.id, e.target.value)}
+                    placeholder={t('form.repoPlaceholder') || 'owner/repo or GitHub/GitLab/Bitbucket URL'}
+                    className="input-japanese block w-full pl-3 pr-3 py-2.5 border-[var(--border-color)] rounded-lg bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
+                  <button
+                    type="button"
+                    className="btn-japanese px-3 py-2.5 rounded-lg"
+                    onClick={() => removeRepoInput(row.id)}
+                    aria-label="Remove repository input"
+                  >
+                    {(t && typeof t === 'function' && t('common.remove') !== 'common.remove')
+                      ? t('common.remove')
+                      : 'Remove'}
+                  </button>
+                </div>
+              ))}
+
+              {/* Add button under input */}
+              <div>
+                <button type="button" className="btn-japanese px-4 py-2.5 rounded-lg" onClick={addRepoInput}>
+                  {t('common.addAnother') || 'Add another repo'}
+                </button>
+              </div>
+
+              <div className="flex justify-start">
+                <button
+                  type="submit"
+                  className="btn-japanese px-6 py-2.5 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
+                  disabled={isSubmitting}
+                >
+                  {isSubmitting ? t('common.processing') : t('common.generateWiki')}
+                </button>
+              </div>
             </div>
           </form>
 

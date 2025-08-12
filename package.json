@@ -6,7 +6,9 @@
     "dev": "next dev --turbopack --port 3000",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "gen:types": "node scripts/generate-fe-types.mjs && python3 scripts/generate-be-types.py",
+    "postinstall": "node -e \"if(process.env.CI==='true'||process.env.NODE_ENV==='production'){process.exit(0)}\" || npm run gen:types"
   },
   "dependencies": {
     "mermaid": "^11.4.1",

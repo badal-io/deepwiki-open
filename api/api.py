@@ -4,6 +4,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from typing import List, Optional, Dict, Any, Literal
+import hashlib
+import unicodedata
+import time
 import json
 from datetime import datetime
 from pydantic import BaseModel, Field
@@ -319,6 +322,208 @@ async def get_local_repo_structure(path: str = Query(None, description="Path to 
             content={"error": f"Error processing local repository: {str(e)}"}
         )
 
+# --- Multi-Repo Models ---
+class MultiRepoAnalyzeRequest(BaseModel):
+    repos: List[RepoInfo]
+    language: Optional[str] = Field('en')
+    provider: Optional[str] = Field('google')
+    model: Optional[str] = None
+    excluded_dirs: Optional[str] = None
+    excluded_files: Optional[str] = None
+    included_dirs: Optional[str] = None
+    included_files: Optional[str] = None
+
+class PerRepoArtifacts(BaseModel):
+    owner: str
+    repo: str
+    repo_type: str
+    architecture_md_path: str
+    architecture_mmd_path: str
+    function_hierarchy_json_path: str
+    function_summaries_json_path: str
+    stakeholders_json_path: str
+    business_logic_json_path: str
+
+class SystemArtifacts(BaseModel):
+    integration_map_path: str
+    interactions_mmd_path: str
+    architecture_system_md_path: str
+
+class AnalysisError(BaseModel):
+    owner: str
+    repo: str
+    repo_type: str
+    message: str
+
+class MultiRepoAnalyzeResponse(BaseModel):
+    systemId: str
+    per_repo: List[PerRepoArtifacts]
+    system: SystemArtifacts
+    partial: Optional[bool] = False
+    errors: Optional[List[AnalysisError]] = []
+
+# --- System docs helpers ---
+SYSTEM_DOCS_DIR = os.path.join(get_adalflow_default_root_path(), "systemdocs")
+os.makedirs(SYSTEM_DOCS_DIR, exist_ok=True)
+
+def _norm(s: Optional[str]) -> str:
+    s = (s or '').strip()
+    return unicodedata.normalize('NFKC', s)
+
+def compute_system_id(repos: List[RepoInfo], language: str) -> str:
+    rows = []
+    for r in repos:
+        r_type = _norm((r.type or '').lower())
+        owner = _norm(r.owner)
+        repo = _norm(r.repo)
+        if r_type == 'local' and r.localPath:
+            owner = 'local'
+            repo = os.path.basename(_norm(r.localPath).rstrip(os.sep))
+        rows.append((r_type, owner, repo))
+    rows.sort(key=lambda x: (x[0], x[1], x[2]))
+    normalized = '\n'.join(f"{t}|{o}|{p}" for (t, o, p) in rows) + f"\nlang={_norm(language)}"
+    return hashlib.sha256(normalized.encode('utf-8')).hexdigest()[:16]
+
+def get_system_dir(system_id: str) -> str:
+    path = os.path.join(SYSTEM_DOCS_DIR, f"system_{system_id}")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+def write_text(path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(content)
+
+@app.post("/api/analyze/multi", response_model=MultiRepoAnalyzeResponse)
+async def analyze_multiple_repos(req: MultiRepoAnalyzeRequest):
+    # Validate
+    if not req.repos or len(req.repos) == 0:
+        raise HTTPException(status_code=400, detail="No repositories provided")
+
+    system_id = compute_system_id(req.repos, req.language or 'en')
+    sys_dir = get_system_dir(system_id)
+    per_repo: List[PerRepoArtifacts] = []
+    errors: List[AnalysisError] = []
+    system_start = time.monotonic()
+
+    # Sequential per-repo analysis using artifact pipeline
+    for r in req.repos:
+        try:
+            repo_start = time.monotonic()
+            artifacts = generate_per_repo_artifacts(r, req)
+            per_repo.append(artifacts)
+            repo_duration = time.monotonic() - repo_start
+            logger.info(f"Analyzed {artifacts.repo_type}:{artifacts.owner}/{artifacts.repo} in {repo_duration:.2f}s")
+        except Exception as e:
+            logger.error(f"Per-repo analysis failed for {r.type}:{r.owner}/{r.repo}: {e}")
+            errors.append(AnalysisError(owner=r.owner, repo=r.repo, repo_type=r.type, message=str(e)))
+
+    # Handle all-fail
+    if len(per_repo) == 0:
+        # write minimal errors file
+        write_text(os.path.join(sys_dir, "errors.json"), json.dumps([e.model_dump() for e in errors], indent=2))
+        resp = MultiRepoAnalyzeResponse(
+            systemId=system_id,
+            per_repo=[],
+            system=SystemArtifacts(
+                integration_map_path=os.path.join(sys_dir, "integration_map.json"),
+                interactions_mmd_path=os.path.join(sys_dir, "interactions.mmd"),
+                architecture_system_md_path=os.path.join(sys_dir, "architecture_system.md"),
+            ),
+            partial=False,
+            errors=errors
+        )
+        return JSONResponse(status_code=400, content=resp.model_dump())
+
+    # Build minimal integration map and system docs from generated per_repo entries
+    # Convert PerRepoArtifacts to dicts for the helper
+    per_repo_dicts = [p.model_dump() for p in per_repo]
+    integration = detect_cross_repo_interactions(per_repo_dicts)
+    interactions_mmd_str = generate_interactions_mermaid(integration)
+    architecture_md_str = generate_architecture_system_md(system_id, per_repo_dicts, integration)
+
+    integration_map = os.path.join(sys_dir, "integration_map.json")
+    interactions_mmd = os.path.join(sys_dir, "interactions.mmd")
+    architecture_system_md = os.path.join(sys_dir, "architecture_system.md")
+
+    write_text(integration_map, json.dumps(integration, indent=2))
+    write_text(interactions_mmd, interactions_mmd_str)
+    write_text(architecture_system_md, architecture_md_str)
+
+    resp = MultiRepoAnalyzeResponse(
+        systemId=system_id,
+        per_repo=per_repo,
+        system=SystemArtifacts(
+            integration_map_path=integration_map,
+            interactions_mmd_path=interactions_mmd,
+            architecture_system_md_path=architecture_system_md,
+        ),
+        partial=(len(errors) > 0),
+        errors=errors
+    )
+    total_duration = time.monotonic() - system_start
+    logger.info(f"System analysis {system_id} completed in {total_duration:.2f}s ({len(per_repo)}/{len(req.repos)} repos succeeded)")
+    return resp
+
+@app.get("/api/system/artifacts")
+async def get_system_artifacts(systemId: str = Query(..., alias="systemId")):
+    sys_dir = get_system_dir(systemId)
+    integration_map = os.path.join(sys_dir, "integration_map.json")
+    interactions_mmd = os.path.join(sys_dir, "interactions.mmd")
+    architecture_system_md = os.path.join(sys_dir, "architecture_system.md")
+
+    def _read(path: str, default: str = ""):
+        try:
+            if os.path.exists(path):
+                with open(path, 'r', encoding='utf-8') as f:
+                    return f.read()
+        except Exception:
+            return default
+        return default
+
+    previews = {
+        "architecture_system_md": _read(architecture_system_md),
+        "interactions_mmd": _read(interactions_mmd)
+    }
+
+    # Gather per-repo artifacts present in dir
+    per_repo: List[Dict[str, Any]] = []
+    try:
+        for fname in os.listdir(sys_dir):
+            if not isinstance(fname, str):
+                continue
+            if fname.startswith("architecture_") and fname.endswith(".md") and not fname.startswith("architecture_system"):
+                base = fname[len("architecture_"):-3]
+                owner_repo = base
+                # Attempt to split owner_repo back
+                parts = owner_repo.split('_', 1)
+                owner = parts[0] if len(parts) > 0 else ""
+                repo = parts[1] if len(parts) > 1 else ""
+                per_repo.append({
+                    "owner": owner,
+                    "repo": repo,
+                    "repo_type": "",
+                    "architecture_md_path": os.path.join(sys_dir, fname),
+                    "architecture_mmd_path": os.path.join(sys_dir, f"architecture_{owner_repo}.mmd"),
+                    "function_hierarchy_json_path": os.path.join(sys_dir, f"function_hierarchy_{owner_repo}.json"),
+                    "function_summaries_json_path": os.path.join(sys_dir, f"function_summaries_{owner_repo}.json"),
+                    "stakeholders_json_path": os.path.join(sys_dir, f"stakeholders_{owner_repo}.json"),
+                    "business_logic_json_path": os.path.join(sys_dir, f"business-logic_{owner_repo}.json"),
+                })
+    except Exception:
+        pass
+
+    return {
+        "systemId": systemId,
+        "per_repo": per_repo,
+        "system": {
+            "integration_map_path": integration_map,
+            "interactions_mmd_path": interactions_mmd,
+            "architecture_system_md_path": architecture_system_md
+        },
+        "previews": previews
+    }
+
 def generate_markdown_export(repo_url: str, pages: List[WikiPage]) -> str:
     """
     Generate Markdown export of wiki pages.
@@ -393,6 +598,12 @@ def generate_json_export(repo_url: str, pages: List[WikiPage]) -> str:
 # Import the simplified chat implementation
 from api.simple_chat import chat_completions_stream
 from api.websocket_wiki import handle_websocket_chat
+from api.data_pipeline import (
+    detect_cross_repo_interactions,
+    generate_interactions_mermaid,
+    generate_architecture_system_md,
+    generate_per_repo_artifacts,
+)
 
 # Add the chat_completions_stream endpoint to the main app
 app.add_api_route("/chat/completions/stream", chat_completions_stream, methods=["POST"])

@@ -8,7 +8,8 @@
     "submit": "Submit",
     "cancel": "Cancel",
     "close": "Close",
-    "loading": "Loading..."
+    "loading": "Loading...",
+    "addAnother": "Add another repo"
   },
   "loading": {
     "initializing": "Initializing wiki generation...",
@@ -26,7 +27,9 @@
     "advancedVisualization": "Advanced Visualization with Mermaid Diagrams",
     "diagramDescription": "DeepWiki automatically generates interactive diagrams to help you understand code structure and relationships:",
     "flowDiagram": "Flow Diagram",
-    "sequenceDiagram": "Sequence Diagram"
+    "sequenceDiagram": "Sequence Diagram",
+    "multiRepoTitle": "Multi-Repo System Analysis",
+    "generateSystemDocs": "Generate System Docs"
   },
   "form": {
     "repository": "Repository",

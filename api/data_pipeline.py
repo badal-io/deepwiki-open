@@ -18,6 +18,18 @@ import requests
 from requests.exceptions import RequestException
 
 from api.tools.embedder import get_embedder
+from typing import Any, Dict, List as TList
+from api.prompts import (
+    build_repo_prefix,
+    build_summarize_architecture_prompt,
+    build_function_hierarchy_prompt,
+    build_function_summaries_prompt,
+    build_stakeholders_prompt,
+    build_business_logic_prompt,
+)
+from api.config import get_model_config
+from adalflow.core.types import ModelType
+from adalflow.core.types import Document as AdalDocument  # alias to avoid confusion
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -839,3 +851,344 @@ class DatabaseManager:
             List[Document]: List of Document objects
         """
         return self.prepare_database(repo_url_or_path, type, access_token)
+
+
+# --- Cross-repo interaction scaffolding ---
+def detect_cross_repo_interactions(per_repo: TList[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Build a minimal integration map from per-repo artifacts.
+
+    For initial implementation, we emit nodes for each repo and leave edges empty.
+    Later, enhance by parsing function summaries and scanning code for HTTP/event interactions.
+    """
+    nodes: TList[Dict[str, Any]] = []
+    edges: TList[Dict[str, Any]] = []
+
+    for p in per_repo:
+        owner = p.get('owner') or ''
+        repo = p.get('repo') or ''
+        repo_type = p.get('repo_type') or ''
+        node_id = f"{repo_type}:{owner}/{repo}".strip(':')
+        nodes.append({
+            'id': node_id,
+            'owner': owner,
+            'repo': repo,
+            'type': repo_type or 'service'
+        })
+
+    return { 'nodes': nodes, 'edges': edges }
+
+
+def generate_interactions_mermaid(integration_map: Dict[str, Any]) -> str:
+    """
+    Produce a simple Mermaid graph based on nodes and edges.
+    """
+    nodes = integration_map.get('nodes', [])
+    edges = integration_map.get('edges', [])
+    lines: TList[str] = ["graph TD"]
+    # Declare nodes
+    for n in nodes:
+        node_id = n.get('id', '').replace(':', '_').replace('/', '_')
+        label = n.get('id', node_id)
+        lines.append(f"  {node_id}[{label}]")
+    # Draw edges if any
+    for e in edges:
+        src = (e.get('from', '') or '').replace(':', '_').replace('/', '_')
+        dst = (e.get('to', '') or '').replace(':', '_').replace('/', '_')
+        label = e.get('endpoint') or e.get('event') or e.get('type') or ''
+        if src and dst:
+            if label:
+                lines.append(f"  {src}-->{dst}:::edgeText")
+            else:
+                lines.append(f"  {src}-->{dst}")
+    return "\n".join(lines)
+
+
+def generate_architecture_system_md(system_id: str, per_repo: TList[Dict[str, Any]], integration_map: Dict[str, Any]) -> str:
+    """
+    Compose a top-level markdown summary linking repositories and integration points.
+    """
+    lines: TList[str] = []
+    lines.append(f"# System Architecture ({len(per_repo)} repos)")
+    lines.append("")
+    lines.append("## Repositories")
+    for p in per_repo:
+        repo_type = p.get('repo_type') or 'repo'
+        owner = p.get('owner') or ''
+        repo = p.get('repo') or ''
+        lines.append(f"- {repo_type}:{owner}/{repo}")
+    lines.append("")
+    lines.append("## Integration Points")
+    if integration_map.get('edges'):
+        for e in integration_map['edges']:
+            etype = e.get('type', 'link')
+            src = e.get('from', '')
+            dst = e.get('to', '')
+            endpoint = e.get('endpoint') or e.get('event') or ''
+            if endpoint:
+                lines.append(f"- {src} → {dst}: {etype} {endpoint}")
+            else:
+                lines.append(f"- {src} → {dst}: {etype}")
+    else:
+        lines.append("- (No cross-repo edges detected)")
+    lines.append("")
+    lines.append(
+        "> Diagram preview available in interactions.mmd. This file is generated and may be enhanced with richer detection later."
+    )
+    return "\n".join(lines)
+
+
+# --- Per-repo artifact generation ---
+def _csv_to_list(value: Any) -> TList[str]:
+    try:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            # already a list
+            return [str(v).strip() for v in value if str(v).strip()]
+        # split by comma
+        return [s.strip() for s in str(value).split(',') if s.strip()]
+    except Exception:
+        return []
+
+
+def _build_files_excerpt(documents: TList[Document], max_files: int = 10, max_chars_per_file: int = 800) -> str:
+    lines: TList[str] = []
+    if not documents:
+        return "(no files indexed)"
+    for i, doc in enumerate(documents[:max_files]):
+        try:
+            path = doc.meta_data.get("file_path") if hasattr(doc, "meta_data") else None
+            header = f"=== {path or 'unknown'} ==="
+            body = (doc.text or "")[:max_chars_per_file]
+            lines.append(header)
+            lines.append(body)
+            lines.append("")
+        except Exception:
+            continue
+    return "\n".join(lines)
+
+
+def generate_per_repo_artifacts(repo, req):
+    """
+    Generate per-repository artifacts and persist them under the deterministic system directory.
+
+    Args:
+        repo: RepoInfo-like object (expects owner, repo, type, token, localPath, repoUrl)
+        req: MultiRepoAnalyzeRequest-like object (expects repos, language, provider, model, include/exclude filters)
+
+    Returns:
+        PerRepoArtifacts model instance from api.api
+    """
+    # Local imports to avoid circular dependencies at module import time
+    from api.api import compute_system_id, get_system_dir, write_text, PerRepoArtifacts
+
+    owner = (getattr(repo, 'owner', '') or '').strip() or 'unknown'
+    repo_name = (getattr(repo, 'repo', '') or '').strip() or 'unknown'
+    repo_type = (getattr(repo, 'type', 'github') or 'github').strip()
+
+    language = getattr(req, 'language', 'en') or 'en'
+    system_id = compute_system_id(getattr(req, 'repos', []) or [], language)
+    sys_dir = get_system_dir(system_id)
+
+    # Resolve repository URL or local path
+    if repo_type == 'local' and getattr(repo, 'localPath', None):
+        repo_url_or_path = getattr(repo, 'localPath')
+    elif getattr(repo, 'repoUrl', None):
+        repo_url_or_path = getattr(repo, 'repoUrl')
+    else:
+        if repo_type == 'gitlab':
+            repo_url_or_path = f"https://gitlab.com/{owner}/{repo_name}"
+        elif repo_type == 'bitbucket':
+            repo_url_or_path = f"https://bitbucket.org/{owner}/{repo_name}"
+        else:
+            # default to GitHub
+            repo_url_or_path = f"https://github.com/{owner}/{repo_name}"
+
+    # Prepare/include/exclude filters
+    excluded_dirs = _csv_to_list(getattr(req, 'excluded_dirs', None)) or None
+    excluded_files = _csv_to_list(getattr(req, 'excluded_files', None)) or None
+    included_dirs = _csv_to_list(getattr(req, 'included_dirs', None)) or None
+    included_files = _csv_to_list(getattr(req, 'included_files', None)) or None
+
+    # Build index and obtain documents
+    documents: TList[Document] = []
+    try:
+        dbm = DatabaseManager()
+        documents = dbm.prepare_database(
+            repo_url_or_path=repo_url_or_path,
+            type=repo_type,
+            access_token=getattr(repo, 'token', None),
+            excluded_dirs=excluded_dirs,
+            excluded_files=excluded_files,
+            included_dirs=included_dirs,
+            included_files=included_files,
+        )
+        # Prefer transformed docs if available
+        try:
+            if dbm.db:
+                transformed = dbm.db.get_transformed_data(key='split_and_embed')
+                if transformed:
+                    documents = transformed
+        except Exception:
+            pass
+    except Exception as e:
+        logger.error(f"Failed to prepare database/index for {repo_type}:{owner}/{repo_name}: {e}")
+        # Continue with empty documents
+        documents = []
+
+    # Build repo prefix and lightweight excerpts for prompts
+    repo_prefix = build_repo_prefix(repo_type, owner, repo_name)
+    files_excerpt = _build_files_excerpt(documents)
+
+    # Paths
+    base = f"{owner}_{repo_name}"
+    arch_md = os.path.join(sys_dir, f"architecture_{base}.md")
+    arch_mmd = os.path.join(sys_dir, f"architecture_{base}.mmd")
+    func_h = os.path.join(sys_dir, f"function_hierarchy_{base}.json")
+    func_s = os.path.join(sys_dir, f"function_summaries_{base}.json")
+    stake = os.path.join(sys_dir, f"stakeholders_{base}.json")
+    biz = os.path.join(sys_dir, f"business-logic_{base}.json")
+
+    # Prepare prompts
+    arch_prompt = build_summarize_architecture_prompt(repo_prefix, files_excerpt, language)
+    func_h_prompt = build_function_hierarchy_prompt(repo_prefix, files_excerpt, language)
+    func_s_prompt = build_function_summaries_prompt(repo_prefix, files_excerpt, language)
+    stake_prompt = build_stakeholders_prompt(repo_prefix, files_excerpt, language)
+    biz_prompt = build_business_logic_prompt(repo_prefix, files_excerpt, language)
+
+    def _call_llm(prompt: str) -> str:
+        try:
+            provider = getattr(req, 'provider', None) or 'google'
+            model = getattr(req, 'model', None)
+            cfg = get_model_config(provider, model)
+            model_client_cls = cfg["model_client"]
+            model_kwargs = dict(cfg.get("model_kwargs", {}))
+            # Prefer non-streaming for deterministic text
+            if 'stream' in model_kwargs:
+                model_kwargs['stream'] = False
+            # Instantiate client and call
+            client = model_client_cls()
+            api_kwargs = client.convert_inputs_to_api_kwargs(
+                input=prompt,
+                model_kwargs=model_kwargs,
+                model_type=ModelType.LLM,
+            )
+            completion = client.call(api_kwargs=api_kwargs, model_type=ModelType.LLM)
+            # Normalize to string across client types
+            try:
+                # OpenAI/Azure: ChatCompletion
+                if hasattr(completion, 'choices'):
+                    choice0 = completion.choices[0]
+                    if hasattr(choice0, 'message') and hasattr(choice0.message, 'content'):
+                        return choice0.message.content or ""
+                # Dashscope parse returns GeneratorOutput
+                if hasattr(completion, 'data') and isinstance(getattr(completion, 'data'), (str,)):
+                    return completion.data  # type: ignore
+                # Fallback to string
+                return str(completion)
+            except Exception:
+                return str(completion)
+        except Exception as e:
+            logger.warning(f"LLM call failed, falling back to deterministic scaffold: {e}")
+            return ""
+
+    # Call LLMs with graceful fallbacks
+    arch_md_content = _call_llm(arch_prompt)
+    if not arch_md_content or "# Architecture" not in arch_md_content:
+        # Ensure required structure exists even without LLM
+        arch_md_content = (
+            f"# Architecture — {repo_prefix}\n\n"
+            f"## Overview\n\nDocuments indexed: {len(documents)}\n\n"
+            f"## Key Modules\n\n- ...\n\n"
+            f"## Data Flows\n\n- ...\n\n"
+            f"## Infra/Config\n\n- ...\n\n"
+            f"## Risks/Gaps\n\n- ...\n\n"
+            f"## Cross-Repo Relationships\n\n- (to be enriched)\n"
+        )
+
+    arch_mmd_content = f"graph TD\n  A[{repo_prefix}]-->B[Key Modules]\n  A-->C[Data Flows]\n"
+
+    def _safe_json_parse(text: str) -> Dict[str, Any]:
+        try:
+            return json.loads(text) if text else {}
+        except Exception:
+            # Try to salvage JSON-like content
+            try:
+                start = text.find('{')
+                end = text.rfind('}')
+                if start != -1 and end != -1 and end > start:
+                    return json.loads(text[start:end+1])
+            except Exception:
+                pass
+            return {}
+
+    # Function hierarchy
+    func_h_text = _call_llm(func_h_prompt)
+    func_h_json = _safe_json_parse(func_h_text)
+    if not func_h_json:
+        func_h_json = {
+            "repo": repo_prefix,
+            "nodes": [
+                {"id": f"{repo_prefix}::README.md#root", "type": "module", "children": []}
+            ],
+        }
+    # Enforce repo prefix on IDs
+    try:
+        for n in func_h_json.get("nodes", []):
+            nid = n.get("id", "")
+            if nid and not nid.startswith(f"{repo_prefix}::"):
+                n["id"] = f"{repo_prefix}::{nid}"
+    except Exception:
+        pass
+
+    # Function summaries
+    func_s_text = _call_llm(func_s_prompt)
+    func_s_json = _safe_json_parse(func_s_text)
+    if not func_s_json:
+        func_s_json = {"repo": repo_prefix, "functions": {}}
+    try:
+        funcs = func_s_json.setdefault("functions", {})
+        fixed_funcs: Dict[str, Any] = {}
+        for fid, fval in funcs.items():
+            key = fid if fid.startswith(f"{repo_prefix}::") else f"{repo_prefix}::{fid}"
+            fixed_funcs[key] = fval
+        func_s_json["functions"] = fixed_funcs
+    except Exception:
+        pass
+
+    # Stakeholders
+    stake_text = _call_llm(stake_prompt)
+    stake_json = _safe_json_parse(stake_text)
+    if not stake_json:
+        stake_json = {"repo": repo_prefix, "stakeholders": []}
+
+    # Business logic
+    biz_text = _call_llm(biz_prompt)
+    biz_json = _safe_json_parse(biz_text)
+    if not biz_json:
+        biz_json = {"repo": repo_prefix, "rules": []}
+
+    # Ensure required section exists in architecture markdown
+    if "Cross-Repo Relationships" not in arch_md_content:
+        arch_md_content = arch_md_content.rstrip() + "\n\n## Cross-Repo Relationships\n\n- (to be enriched)\n"
+
+    # Persist
+    write_text(arch_md, arch_md_content)
+    write_text(arch_mmd, arch_mmd_content)
+    write_text(func_h, json.dumps(func_h_json, indent=2))
+    write_text(func_s, json.dumps(func_s_json, indent=2))
+    write_text(stake, json.dumps(stake_json, indent=2))
+    write_text(biz, json.dumps(biz_json, indent=2))
+
+    return PerRepoArtifacts(
+        owner=owner,
+        repo=repo_name,
+        repo_type=repo_type,
+        architecture_md_path=arch_md,
+        architecture_mmd_path=arch_mmd,
+        function_hierarchy_json_path=func_h,
+        function_summaries_json_path=func_s,
+        stakeholders_json_path=stake,
+        business_logic_json_path=biz,
+    )
