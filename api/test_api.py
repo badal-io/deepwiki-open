@@ -12,7 +12,7 @@ def test_streaming_endpoint(repo_url, query, file_path=None):
         file_path (str, optional): Path to a file in the repository
     """
     # Define the API endpoint
-    url = "http://localhost:8000/chat/completions/stream"
+    url = "http://localhost:8001/chat/completions/stream"
     
     # Define the request payload
     payload = {
@@ -57,14 +57,24 @@ def test_streaming_endpoint(repo_url, query, file_path=None):
     except Exception as e:
         print(f"Error: {str(e)}")
 
+def test_monolith_user_routes():
+    """Test the monolith repository for user routes information."""
+    repo_url = "https://github.com/Runnerly/monolith/"
+    query = "return the code related to the user routes"
+    
+    print("\n" + "="*50)
+    print("Testing monolith repository for user routes...")
+    print("="*50)
+    test_streaming_endpoint(repo_url, query)
+
 if __name__ == "__main__":
-    # Get command line arguments
-    if len(sys.argv) < 3:
-        print("Usage: python test_api.py <repo_url> <query> [file_path]")
-        sys.exit(1)
-    
-    repo_url = sys.argv[1]
-    query = sys.argv[2]
-    file_path = sys.argv[3] if len(sys.argv) > 3 else None
-    
-    test_streaming_endpoint(repo_url, query, file_path)
+    # Check if specific arguments are provided, otherwise run monolith test
+    if len(sys.argv) >= 3:
+        # Original functionality
+        repo_url = sys.argv[1]
+        query = sys.argv[2]
+        file_path = sys.argv[3] if len(sys.argv) > 3 else None
+        test_streaming_endpoint(repo_url, query, file_path)
+    else:
+        # Run monolith test by default
+        test_monolith_user_routes()
