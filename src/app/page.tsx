@@ -8,6 +8,8 @@ import ThemeToggle from '@/components/theme-toggle';
 import Mermaid from '../components/Mermaid';
 import ConfigurationModal from '@/components/ConfigurationModal';
 import ProcessedProjects from '@/components/ProcessedProjects';
+import MultiRepoInput from '@/components/MultiRepoInput';
+import WorkspaceManager from '@/components/WorkspaceManager';
 import { extractUrlPath, extractUrlDomain } from '@/utils/urlDecoder';
 import { useProcessedProjects } from '@/hooks/useProcessedProjects';
 
@@ -76,6 +78,8 @@ export default function Home() {
   };
 
   const [repositoryInput, setRepositoryInput] = useState('https://github.com/AsyncFuncAI/deepwiki-open');
+  const [isMultiRepoMode, setIsMultiRepoMode] = useState(false);
+  const [isWorkspaceManagerOpen, setIsWorkspaceManagerOpen] = useState(false);
 
   const REPO_CONFIG_CACHE_KEY = 'deepwikiRepoConfigCache';
 
@@ -105,15 +109,6 @@ export default function Home() {
     }
   };
 
-  const handleRepositoryInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const newRepoUrl = e.target.value;
-    setRepositoryInput(newRepoUrl);
-    if (newRepoUrl.trim() === "") {
-      // Optionally reset fields if input is cleared
-    } else {
-        loadConfigFromCache(newRepoUrl);
-    }
-  };
 
   useEffect(() => {
     if (repositoryInput) {
@@ -145,12 +140,26 @@ export default function Home() {
   const [authCode, setAuthCode] = useState<string>('');
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
 
+  // Feature flags state
+  const [featureFlags, setFeatureFlags] = useState<{
+    multi_repo_ingestion: {
+      enabled: boolean;
+      max_repos: number;
+      rate_limiting: boolean;
+    };
+    workspace_management: {
+      enabled: boolean;
+      max_workspaces: number;
+    };
+  } | null>(null);
+  const [featureFlagsLoading, setFeatureFlagsLoading] = useState(true);
+
   // Sync the language context with the selectedLanguage state
   useEffect(() => {
     setLanguage(selectedLanguage);
   }, [selectedLanguage, setLanguage]);
 
-  // Fetch authentication status on component mount
+  // Fetch authentication status and feature flags on component mount
   useEffect(() => {
     const fetchAuthStatus = async () => {
       try {
@@ -170,7 +179,38 @@ export default function Home() {
       }
     };
 
+    const fetchFeatureFlags = async () => {
+      try {
+        setFeatureFlagsLoading(true);
+        const response = await fetch('/api/features/status');
+        if (response.ok) {
+          const flags = await response.json();
+          setFeatureFlags(flags);
+          console.debug("Feature flags loaded:", flags);
+        } else {
+          throw new Error(`HTTP ${response.status}`);
+        }
+      } catch (err) {
+        console.error("Failed to fetch feature flags:", err);
+        // Set conservative defaults if fetch fails
+        setFeatureFlags({
+          multi_repo_ingestion: {
+            enabled: false,
+            max_repos: 5,
+            rate_limiting: true
+          },
+          workspace_management: {
+            enabled: false,
+            max_workspaces: 3
+          }
+        });
+      } finally {
+        setFeatureFlagsLoading(false);
+      }
+    };
+
     fetchAuthStatus();
+    fetchFeatureFlags();
   }, []);
 
   // Parse repository URL/input and extract owner and repo
@@ -251,19 +291,142 @@ export default function Home() {
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
-    // Parse repository input to validate
-    const parsedRepo = parseRepositoryInput(repositoryInput);
+    if (isMultiRepoMode) {
+      // Multi-repo mode: validate all repos
+      const repos = repositoryInput.split(/[\n,]+/)
+        .map(line => line.trim())
+        .filter(line => line.length > 0);
+      
+      if (repos.length === 0) {
+        setError('Please enter at least one repository URL');
+        return;
+      }
+      
+      if (repos.length > 10) {
+        setError('Maximum 10 repositories allowed');
+        return;
+      }
+      
+      // Basic validation for each repo
+      for (const repo of repos) {
+        const parsedRepo = parseRepositoryInput(repo);
+        if (!parsedRepo) {
+          setError(`Invalid repository format: ${repo}`);
+          return;
+        }
+      }
+      
+      // If all valid, open the configuration modal
+      setError(null);
+      setIsConfigModalOpen(true);
+    } else {
+      // Single repo mode: existing validation
+      const parsedRepo = parseRepositoryInput(repositoryInput);
 
-    if (!parsedRepo) {
-      setError('Invalid repository format. Use "owner/repo", GitHub/GitLab/BitBucket URL, or a local folder path like "/path/to/folder" or "C:\\path\\to\\folder".');
-      return;
+      if (!parsedRepo) {
+        setError('Invalid repository format. Use "owner/repo", GitHub/GitLab/BitBucket URL, or a local folder path like "/path/to/folder" or "C:\\path\\to\\folder".');
+        return;
+      }
+
+      // If valid, open the configuration modal
+      setError(null);
+      setIsConfigModalOpen(true);
     }
-
-    // If valid, open the configuration modal
-    setError(null);
-    setIsConfigModalOpen(true);
   };
 
+  const handleGenerateMultiRepoWiki = async () => {
+    setIsSubmitting(true);
+    setIsConfigModalOpen(false);
+    
+    try {
+      // Parse all repository URLs
+      const repos = repositoryInput.split(/[\n,]+/)
+        .map(line => line.trim())
+        .filter(line => line.length > 0);
+      
+      // Build request for multi-repo endpoint
+      const repoInputs = repos.map(repoUrl => {
+        const parsed = parseRepositoryInput(repoUrl);
+        if (!parsed) {
+          throw new Error(`Invalid repository: ${repoUrl}`);
+        }
+        
+        return {
+          url: repoUrl,
+          type: parsed.type || selectedPlatform || 'github',
+          token: accessToken || undefined,
+          branch: undefined // Could be extended to support per-repo branches
+        };
+      });
+      
+      // Call multi-repo ingestion endpoint
+      const response = await fetch('/api/multi-repo/ingest', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          repos: repoInputs,
+          workspace_id: undefined, // Let server generate
+          options: {
+            shallow: true,
+            max_size_mb: 500,
+            ttl_hours: 24
+          }
+        })
+      });
+      
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(errorData.detail || 'Failed to create multi-repo workspace');
+      }
+      
+      const workspace = await response.json();
+      console.log('Multi-repo workspace created:', workspace);
+      
+      // Check for warnings or partial failures
+      if (workspace.warnings && workspace.warnings.length > 0) {
+        const warningMessage = `Workspace created with warnings:\n${workspace.warnings.join('\n')}\n\nProceed anyway?`;
+        if (!confirm(warningMessage)) {
+          setIsSubmitting(false);
+          return;
+        }
+      }
+      
+      if (workspace.status === 'partial') {
+        const partialMessage = `${workspace.repos_processed} out of ${workspace.total_repos} repositories processed successfully.\n\nProceed with partial workspace?`;
+        if (!confirm(partialMessage)) {
+          setIsSubmitting(false);
+          return;
+        }
+      }
+      
+      // Now process the workspace as a single local repository
+      const params = new URLSearchParams();
+      params.append('type', 'local');
+      params.append('local_path', encodeURIComponent(workspace.workspace_path));
+      params.append('language', selectedLanguage);
+      params.append('is_comprehensive_view', isComprehensiveView.toString());
+      params.append('provider', provider || '');
+      params.append('model', isCustomModel ? customModel : model || '');
+      
+      if (excludedDirs) params.append('excluded_dirs', excludedDirs);
+      if (excludedFiles) params.append('excluded_files', excludedFiles);
+      if (includedDirs) params.append('included_dirs', includedDirs);
+      if (includedFiles) params.append('included_files', includedFiles);
+      if (authCode) params.append('authorization_code', authCode);
+      
+      // Navigate to wiki generation page
+      // Using a special workspace ID as the "owner" and "multi-repo" as the repo name
+      router.push(`/${workspace.workspace_id}/multi-repo?${params.toString()}`);
+      
+    } catch (error) {
+      console.error('Error creating multi-repo workspace:', error);
+      setError(error instanceof Error ? error.message : 'Failed to process multiple repositories');
+      setIsSubmitting(false);
+    }
+  };
+  
   const validateAuthCode = async () => {
     try {
       if(authRequired) {
@@ -304,6 +467,11 @@ export default function Home() {
     if (isSubmitting) {
       console.log('Form submission already in progress, ignoring duplicate click');
       return;
+    }
+    
+    // Handle multi-repo mode
+    if (isMultiRepoMode) {
+      return handleGenerateMultiRepoWiki();
     }
 
     try {
@@ -417,12 +585,20 @@ export default function Home() {
             {/* Repository URL input and submit button */}
             <div className="flex flex-col sm:flex-row gap-2">
               <div className="relative flex-1">
-                <input
-                  type="text"
+                <MultiRepoInput
                   value={repositoryInput}
-                  onChange={handleRepositoryInputChange}
-                  placeholder={t('form.repoPlaceholder') || "owner/repo, GitHub/GitLab/BitBucket URL, or local folder path"}
-                  className="input-japanese block w-full pl-10 pr-3 py-2.5 border-[var(--border-color)] rounded-lg bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  onChange={setRepositoryInput}
+                  isMultiMode={isMultiRepoMode}
+                  onToggleMode={setIsMultiRepoMode}
+                  maxRepos={featureFlags?.multi_repo_ingestion.max_repos || 10}
+                  placeholder={isMultiRepoMode 
+                    ? "Enter repository URLs (one per line or comma-separated)"
+                    : t('form.repoPlaceholder') || "owner/repo, GitHub/GitLab/BitBucket URL, or local folder path"
+                  }
+                  className="input-japanese border-[var(--border-color)] bg-transparent text-[var(--foreground)] focus:border-[var(--accent-primary)]"
+                  disabled={isSubmitting || featureFlagsLoading || (!featureFlagsLoading && !featureFlags?.multi_repo_ingestion.enabled)}
+                  isProcessing={isSubmitting && isMultiRepoMode}
+                  multiRepoEnabled={!featureFlagsLoading && (featureFlags?.multi_repo_ingestion.enabled || false)}
                 />
                 {error && (
                   <div className="text-[var(--highlight)] text-xs mt-1">
@@ -432,13 +608,35 @@ export default function Home() {
               </div>
               <button
                 type="submit"
-                className="btn-japanese px-6 py-2.5 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
+                className="btn-japanese px-6 py-2.5 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
                 disabled={isSubmitting}
               >
-                {isSubmitting ? t('common.processing') : t('common.generateWiki')}
+                {isSubmitting && (
+                  <svg className="animate-spin h-4 w-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                  </svg>
+                )}
+                {isSubmitting 
+                  ? (isMultiRepoMode ? 'Creating Workspace...' : (t('common.processing') || 'Processing...'))
+                  : (isMultiRepoMode ? 'Generate Multi-Repo Wiki' : (t('common.generateWiki') || 'Generate Wiki'))
+                }
               </button>
             </div>
           </form>
+
+          {/* Workspace Management */}
+          {isMultiRepoMode && featureFlags?.workspace_management.enabled && (
+            <div className="mt-4 text-center">
+              <button
+                onClick={() => setIsWorkspaceManagerOpen(true)}
+                className="text-sm text-blue-500 hover:text-blue-600 underline"
+                disabled={!featureFlags?.workspace_management.enabled}
+              >
+                Manage My Workspaces
+              </button>
+            </div>
+          )}
 
           {/* Configuration Modal */}
           <ConfigurationModal
@@ -620,6 +818,12 @@ export default function Home() {
           </div>
         </div>
       </footer>
+
+      {/* Workspace Manager Modal */}
+      <WorkspaceManager
+        isOpen={isWorkspaceManagerOpen}
+        onClose={() => setIsWorkspaceManagerOpen(false)}
+      />
     </div>
   );
 }

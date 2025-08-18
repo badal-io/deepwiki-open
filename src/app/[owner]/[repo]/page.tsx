@@ -182,6 +182,10 @@ export default function RepoWikiPage() {
   // Extract owner and repo from route params
   const owner = params.owner as string;
   const repo = params.repo as string;
+  
+  // Check if this is a multi-repo workspace
+  const isWorkspace = repo === 'multi-repo' && owner.startsWith('ws_');
+  const workspaceId = isWorkspace ? owner : null;
 
   // Extract tokens from search params
   const token = searchParams.get('token') || '';
@@ -204,14 +208,28 @@ export default function RepoWikiPage() {
   const { messages } = useLanguage();
 
   // Initialize repo info
-  const repoInfo = useMemo<RepoInfo>(() => ({
-    owner,
-    repo,
-    type: repoType,
-    token: token || null,
-    localPath: localPath || null,
-    repoUrl: repoUrl || null
-  }), [owner, repo, repoType, localPath, repoUrl, token]);
+  const repoInfo = useMemo<RepoInfo>(() => {
+    if (isWorkspace) {
+      // For workspaces, use the workspace ID and set type to 'local'
+      return {
+        owner: workspaceId!,
+        repo: 'multi-repo',
+        type: 'local',
+        token: null,
+        localPath: localPath || null,
+        repoUrl: null
+      };
+    }
+    
+    return {
+      owner,
+      repo,
+      type: repoType,
+      token: token || null,
+      localPath: localPath || null,
+      repoUrl: repoUrl || null
+    };
+  }, [owner, repo, repoType, localPath, repoUrl, token, isWorkspace, workspaceId]);
 
   // State variables
   const [isLoading, setIsLoading] = useState(true);
@@ -2036,14 +2054,20 @@ IMPORTANT:
                     ) : (
                       <FaBitbucket className="mr-2" />
                     )}
-                    <a
-                      href={effectiveRepoInfo.repoUrl ?? ''}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-[var(--accent-primary)] transition-colors border-b border-[var(--border-color)] hover:border-[var(--accent-primary)]"
-                    >
-                      {effectiveRepoInfo.owner}/{effectiveRepoInfo.repo}
-                    </a>
+                    {isWorkspace ? (
+                      <span className="text-[var(--foreground)]">
+                        Multi-Repository Workspace
+                      </span>
+                    ) : (
+                      <a
+                        href={effectiveRepoInfo.repoUrl ?? ''}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="hover:text-[var(--accent-primary)] transition-colors border-b border-[var(--border-color)] hover:border-[var(--accent-primary)]"
+                      >
+                        {effectiveRepoInfo.owner}/{effectiveRepoInfo.repo}
+                      </a>
+                    )}
                   </>
                 )}
               </div>

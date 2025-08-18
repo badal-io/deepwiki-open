@@ -1,5 +1,6 @@
 import os
 import logging
+from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -31,6 +32,28 @@ app.add_middleware(
     allow_methods=["*"],  # Allows all methods
     allow_headers=["*"],  # Allows all headers
 )
+
+# Startup and shutdown event handlers
+@app.on_event("startup")
+async def startup_event():
+    """Initialize background services on startup"""
+    # Validate environment configuration
+    validation_results = validate_environment()
+    
+    if not validation_results["valid"]:
+        logger.error("Environment validation failed. Some features may not work correctly.")
+        for error in validation_results["errors"]:
+            logger.error(f"Environment error: {error}")
+    else:
+        logger.info("Environment validation passed")
+    
+    # Start background scheduler
+    await start_scheduler()
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Clean up background services on shutdown"""
+    await stop_scheduler()
 
 # Helper function to get adalflow root path
 def get_adalflow_default_root_path():
@@ -145,6 +168,25 @@ class AuthorizationConfig(BaseModel):
     code: str = Field(..., description="Authorization code")
 
 from api.config import configs, WIKI_AUTH_MODE, WIKI_AUTH_CODE
+from api.multi_repo import (
+    MultiRepoRequest, 
+    WorkspaceResponse, 
+    workspace_builder,
+    get_session_id,
+    is_workspace_owner
+)
+from api.scheduler import start_scheduler, stop_scheduler
+from api.rate_limiter import check_multi_repo_rate_limit, get_multi_repo_rate_limit_info
+from api.feature_flags import (
+    is_multi_repo_enabled,
+    is_workspace_management_enabled,
+    get_multi_repo_max_repos,
+    is_multi_repo_rate_limiting_enabled,
+    get_max_workspaces_per_user,
+    feature_flags
+)
+from api.workspace_validator import get_workspace_validator
+from api.env_validator import validate_environment
 
 @app.get("/lang/config")
 async def get_lang_config():
@@ -156,6 +198,66 @@ async def get_auth_status():
     Check if authentication is required for the wiki.
     """
     return {"auth_required": WIKI_AUTH_MODE}
+
+@app.get("/features/status")
+async def get_feature_status(http_request: Request):
+    """
+    Get the status of available features for the current user.
+    """
+    session_id = get_session_id(http_request)
+    
+    return {
+        "multi_repo_ingestion": {
+            "enabled": is_multi_repo_enabled(session_id),
+            "max_repos": get_multi_repo_max_repos(),
+            "rate_limiting": is_multi_repo_rate_limiting_enabled()
+        },
+        "workspace_management": {
+            "enabled": is_workspace_management_enabled(session_id),
+            "max_workspaces": get_max_workspaces_per_user()
+        }
+    }
+
+@app.get("/admin/features")
+async def get_all_feature_flags(authorization_code: Optional[str] = Query(None, description="Admin authorization code")):
+    """
+    Get all feature flags and their configurations (admin only).
+    """
+    # Check admin authorization
+    if WIKI_AUTH_MODE and WIKI_AUTH_CODE != authorization_code:
+        raise HTTPException(status_code=401, detail="Admin authorization required")
+    
+    return feature_flags.list_flags()
+
+@app.post("/admin/features/{flag_name}")
+async def update_feature_flag(
+    flag_name: str,
+    updates: Dict[str, Any],
+    authorization_code: Optional[str] = Query(None, description="Admin authorization code")
+):
+    """
+    Update a feature flag configuration (admin only).
+    """
+    # Check admin authorization
+    if WIKI_AUTH_MODE and WIKI_AUTH_CODE != authorization_code:
+        raise HTTPException(status_code=401, detail="Admin authorization required")
+    
+    try:
+        # Validate flag name
+        from api.feature_flags import FeatureFlag
+        flag = next((f for f in FeatureFlag if f.value == flag_name), None)
+        if not flag:
+            raise HTTPException(status_code=404, detail=f"Feature flag '{flag_name}' not found")
+        
+        # Update the flag
+        feature_flags.update_flag(flag, **updates)
+        feature_flags.save_flags_to_file()
+        
+        return {"message": f"Feature flag '{flag_name}' updated successfully", "updates": updates}
+        
+    except Exception as e:
+        logger.error(f"Error updating feature flag {flag_name}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to update feature flag: {str(e)}")
 
 @app.post("/auth/validate")
 async def validate_auth_code(request: AuthorizationConfig):
@@ -574,6 +676,272 @@ async def root():
     }
 
 # --- Processed Projects Endpoint --- (New Endpoint)
+# --- Multi-Repository Ingestion Endpoints ---
+@app.post("/api/multi-repo/ingest", response_model=WorkspaceResponse)
+async def ingest_multi_repo(request: MultiRepoRequest, http_request: Request):
+    """
+    Ingest multiple repositories by creating a fusion workspace.
+    
+    This endpoint creates a temporary workspace that combines multiple repositories
+    under subdirectories, then returns the workspace path for processing through
+    the existing single-repo pipeline.
+    
+    Args:
+        request: MultiRepoRequest containing list of repos and options
+    
+    Returns:
+        WorkspaceResponse with workspace details and path
+    """
+    try:
+        # Get session ID for ownership tracking and rate limiting
+        session_id = get_session_id(http_request)
+        
+        # Check if multi-repo feature is enabled
+        if not is_multi_repo_enabled(session_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Multi-repository ingestion is currently disabled. Please try again later or contact support."
+            )
+        
+        # Validate repository count against feature flag limits
+        max_repos = get_multi_repo_max_repos()
+        if len(request.repos) > max_repos:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Too many repositories. Maximum allowed: {max_repos}, requested: {len(request.repos)}"
+            )
+        
+        logger.info(f"Starting multi-repo ingestion for {len(request.repos)} repositories")
+        
+        # Check rate limit (if enabled by feature flag)
+        if is_multi_repo_rate_limiting_enabled() and not check_multi_repo_rate_limit(session_id):
+            rate_info = get_multi_repo_rate_limit_info(session_id)
+            reset_time = datetime.fromtimestamp(rate_info["reset"]).strftime("%H:%M:%S")
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded. You can create {rate_info['remaining']} more workspaces. Limit resets at {reset_time}.",
+                headers={
+                    "X-RateLimit-Limit": str(rate_info["limit"]),
+                    "X-RateLimit-Remaining": str(rate_info["remaining"]),
+                    "X-RateLimit-Reset": str(rate_info["reset"])
+                }
+            )
+        
+        # Create fusion workspace with timeout
+        try:
+            response = await asyncio.wait_for(
+                workspace_builder.create_fusion_workspace(request, session_id),
+                timeout=1800  # 30 minutes timeout for workspace creation
+            )
+        except asyncio.TimeoutError:
+            logger.error(f"Workspace creation timed out after 30 minutes for session {session_id[:8]}...")
+            raise HTTPException(
+                status_code=408,
+                detail="Workspace creation timed out. Please try with fewer repositories or smaller repositories."
+            )
+        
+        # Add rate limit headers to successful response
+        rate_info = get_multi_repo_rate_limit_info(session_id)
+        logger.info(f"Multi-repo workspace created: {response.workspace_id} (processed: {response.repos_processed}/{response.total_repos})")
+        return response
+        
+    except ValueError as e:
+        logger.error(f"Validation error in multi-repo ingestion: {str(e)}")
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        # Re-raise HTTP exceptions (like rate limiting) as-is
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error in multi-repo ingestion: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to create fusion workspace: {str(e)}")
+
+@app.delete("/api/multi-repo/workspace/{workspace_id}")
+async def delete_workspace(workspace_id: str, http_request: Request):
+    """
+    Delete a specific multi-repo workspace.
+    
+    Args:
+        workspace_id: The workspace ID to delete
+    
+    Returns:
+        Success message
+    """
+    try:
+        # Get session ID for access control
+        session_id = get_session_id(http_request)
+        
+        # Check if workspace management is enabled
+        if not is_workspace_management_enabled(session_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Workspace management is currently disabled."
+            )
+        
+        workspace_path = Path(workspace_builder.workspace_root) / workspace_id
+        
+        if not workspace_path.exists():
+            raise HTTPException(status_code=404, detail=f"Workspace {workspace_id} not found")
+        
+        # Check ownership
+        if not is_workspace_owner(workspace_id, session_id, workspace_builder.workspace_root):
+            raise HTTPException(status_code=403, detail="Access denied: You don't own this workspace")
+        
+        # Remove the workspace
+        import shutil
+        shutil.rmtree(workspace_path)
+        
+        logger.info(f"Deleted workspace: {workspace_id} by session: {session_id[:8]}...")
+        return {"message": f"Workspace {workspace_id} deleted successfully"}
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error deleting workspace {workspace_id}: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to delete workspace: {str(e)}")
+
+@app.get("/api/multi-repo/workspaces")
+async def list_user_workspaces(http_request: Request):
+    """
+    List workspaces owned by the current session.
+    
+    Returns:
+        List of workspace metadata for user's workspaces
+    """
+    try:
+        session_id = get_session_id(http_request)
+        
+        # Check if workspace management is enabled
+        if not is_workspace_management_enabled(session_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Workspace management is currently disabled."
+            )
+        user_workspaces = []
+        
+        workspace_root = Path(workspace_builder.workspace_root)
+        if not workspace_root.exists():
+            return {"workspaces": []}
+        
+        for workspace_dir in workspace_root.iterdir():
+            if not workspace_dir.is_dir():
+                continue
+            
+            if is_workspace_owner(workspace_dir.name, session_id, workspace_root):
+                metadata_file = workspace_dir / ".deepwiki_metadata.json"
+                if metadata_file.exists():
+                    try:
+                        with open(metadata_file, 'r') as f:
+                            metadata = json.load(f)
+                        
+                        # Calculate current size
+                        size_bytes = sum(
+                            f.stat().st_size 
+                            for f in workspace_dir.rglob('*') 
+                            if f.is_file()
+                        )
+                        size_mb = round(size_bytes / (1024 * 1024), 2)
+                        
+                        user_workspaces.append({
+                            "workspace_id": workspace_dir.name,
+                            "created_at": metadata.get("created_at"),
+                            "expires_at": metadata.get("expires_at"),
+                            "size_mb": size_mb,
+                            "repo_count": len(metadata.get("repos", [])),
+                            "repos": [repo.get("url", "unknown") for repo in metadata.get("repos", [])]
+                        })
+                    except Exception as e:
+                        logger.warning(f"Error reading workspace metadata for {workspace_dir.name}: {e}")
+        
+        # Sort by creation time (newest first)
+        user_workspaces.sort(key=lambda w: w.get("created_at", ""), reverse=True)
+        
+        return {"workspaces": user_workspaces}
+        
+    except Exception as e:
+        logger.error(f"Error listing user workspaces: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to list workspaces: {str(e)}")
+
+@app.post("/api/multi-repo/cleanup")
+async def cleanup_workspaces():
+    """
+    Manually trigger cleanup of expired workspaces.
+    
+    Returns:
+        List of cleaned workspace IDs
+    """
+    try:
+        cleaned = await workspace_builder.cleanup_expired_workspaces()
+        logger.info(f"Cleaned up {len(cleaned)} expired workspaces")
+        return {"cleaned": cleaned, "count": len(cleaned)}
+        
+    except Exception as e:
+        logger.error(f"Error during workspace cleanup: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Cleanup failed: {str(e)}")
+
+@app.get("/api/multi-repo/workspace/{workspace_id}/health")
+async def check_workspace_health(workspace_id: str, http_request: Request):
+    """
+    Check the health and validation status of a specific workspace.
+    
+    Args:
+        workspace_id: The workspace ID to validate
+    
+    Returns:
+        Detailed validation report
+    """
+    try:
+        session_id = get_session_id(http_request)
+        
+        # Check if workspace management is enabled
+        if not is_workspace_management_enabled(session_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Workspace health checks are currently disabled."
+            )
+        
+        # Check ownership (optional - can be made more permissive for health checks)
+        if not is_workspace_owner(workspace_id, session_id, workspace_builder.workspace_root):
+            # For health checks, we might want to be more permissive
+            # or provide limited information for non-owners
+            logger.warning(f"Health check requested for workspace {workspace_id} by non-owner {session_id[:8]}...")
+        
+        validator = get_workspace_validator()
+        validation_report = validator.validate_workspace(workspace_id)
+        
+        logger.info(f"Health check completed for workspace {workspace_id}: {validation_report['status']}")
+        return validation_report
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error checking workspace health for {workspace_id}: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Health check failed: {str(e)}")
+
+@app.get("/api/multi-repo/health/all")
+async def check_all_workspaces_health(authorization_code: Optional[str] = Query(None, description="Admin authorization code")):
+    """
+    Check health of all workspaces (admin only).
+    
+    Returns:
+        Summary report of all workspace health statuses
+    """
+    try:
+        # Check admin authorization
+        if WIKI_AUTH_MODE and WIKI_AUTH_CODE != authorization_code:
+            raise HTTPException(status_code=401, detail="Admin authorization required")
+        
+        validator = get_workspace_validator()
+        health_report = validator.validate_all_workspaces()
+        
+        logger.info(f"Global health check completed: {health_report['summary']}")
+        return health_report
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error during global health check: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Global health check failed: {str(e)}")
+
 @app.get("/api/processed_projects", response_model=List[ProcessedProjectEntry])
 async def get_processed_projects():
     """
